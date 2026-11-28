@@ -1,0 +1,28 @@
+# ==============================================================================
+# g33k-storage reference /etc/fstab entries ("nas01" 5-tier setup, Linux 6.12+)
+# ==============================================================================
+# Tip: Lock underlying empty /mnt/* mountpoint directories on rootfs with
+# `chmod 0555` + `chattr +i` (while unmounted) so an unmounted tier can never
+# accidentally absorb writes onto the OS boot drive.
+
+# --- Local & iSCSI Btrfs Tiers (relatime+lazytime buffers atime in RAM; zstd:1 skips incompressible media) ---
+UUID=00000000-1111-2222-3333-444444444444  /mnt/nvme-hot   btrfs  relatime,lazytime,compress=zstd:1,discard=async,space_cache=v2  0 0
+UUID=11111111-2222-3333-4444-555555555555  /mnt/sata-ssd   btrfs  relatime,lazytime,compress=zstd:1,discard=async,space_cache=v2  0 0
+UUID=66666666-7777-8888-9999-aaaaaaaaaaaa  /mnt/usb-ssd    btrfs  nofail,relatime,lazytime,compress=zstd:1                        0 0
+# Multi-LUN iSCSI NAS Btrfs pool:
+UUID=bbbbbbbb-cccc-dddd-eeee-ffffffffffff  /mnt/nas-iscsi  btrfs  _netdev,nofail,relatime,lazytime,compress=zstd:1,subvol=/,x-systemd.mount-timeout=300s,x-systemd.device-timeout=90s,x-systemd.after=open-iscsi.service  0 0
+
+# --- RAM Transcode Scratch (0 B RAM consumed when idle; eliminates SSD write amplification) ---
+tmpfs  /mnt/transcode-ram  tmpfs  defaults,noatime,nosuid,nodev,size=32G,mode=1777  0 0
+
+# --- Unified Single Volume (/mnt/storage) via MergerFS 2.40+ with Linux 6.12 FUSE Passthrough ---
+# Boot-safe design:
+#   - Mounts initially with guaranteed core flash branches (`nvme-hot` + `sata-ssd`) so boot never stalls
+#     if optional USB (`usb-ssd`), iSCSI (`nas-iscsi`), or WAN S3 (`JuiceFS`) tiers are offline at boot.
+#   - `g33k-mergerfs-sync.service` and `g33k-juicefs@*.service` attach all mounted optional tiers dynamically
+#     (`usb-ssd=RW`, `nas-iscsi=RW`, `s3-archive=NC`, `s3-legacy=RO`) via `user.mergerfs.branches`.
+/mnt/nvme-hot/storage=RW:/mnt/sata-ssd/storage=RW  /mnt/storage  fuse.mergerfs  defaults,_netdev,nofail,allow_other,cache.files=partial,dropcacheonclose=false,passthrough.io=rw,category.create=ff,func.getattr=ff,cache.statfs=60,cache.attr=10,cache.entry=10,cache.negative_entry=10,moveonenospc=true,minfreespace=150G,inodecalc=hybrid-hash,noforget,fsname=g33k-storage,x-systemd.requires=mnt-nvme\x2dhot.mount,x-systemd.after=mnt-nvme\x2dhot.mount,x-systemd.requires=mnt-sata\x2dssd.mount,x-systemd.after=mnt-sata\x2dssd.mount,x-systemd.after=mnt-usb\x2dssd.mount,x-systemd.after=mnt-nas\x2discsi.mount  0 0
+
+# --- Optional Local-Only MergerFS View for Batch Scanners / Transcoders ---
+# Omits Tier-4 JuiceFS S3 branches so batch ffprobe/transcode scans never trigger WAN S3 egress:
+/mnt/nvme-hot/storage=RW:/mnt/sata-ssd/storage=RW:/mnt/usb-ssd/storage=RW:/mnt/nas-iscsi/storage=RW  /mnt/storage-local  fuse.mergerfs  defaults,_netdev,nofail,allow_other,cache.files=partial,dropcacheonclose=false,passthrough.io=rw,category.create=ff,func.getattr=ff,cache.statfs=60,cache.attr=10,cache.entry=10,cache.negative_entry=10,moveonenospc=true,minfreespace=150G,inodecalc=hybrid-hash,noforget,fsname=g33k-storage-local,x-systemd.requires=mnt-nvme\x2dhot.mount,x-systemd.after=mnt-nvme\x2dhot.mount,x-systemd.requires=mnt-sata\x2dssd.mount,x-systemd.after=mnt-sata\x2dssd.mount,x-systemd.after=mnt-usb\x2dssd.mount,x-systemd.after=mnt-nas\x2discsi.mount  0 0

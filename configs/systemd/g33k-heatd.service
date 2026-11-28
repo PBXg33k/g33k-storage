@@ -1,0 +1,18 @@
+[Unit]
+Description=g33k-storage fanotify Read-Heat Collector Daemon
+Documentation=https://github.com/PBXg33k/g33k-storage
+After=local-fs.target remote-fs.target network-online.target mnt-storage.mount
+Wants=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/g33k-storage heatd --config /etc/g33k-storage/config.yaml
+Restart=always
+RestartSec=5s
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+
+[Install]
+WantedBy=multi-user.target

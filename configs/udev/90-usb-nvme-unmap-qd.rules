@@ -1,0 +1,10 @@
+# Example install path: /etc/udev/rules.d/90-usb-nvme-unmap-qd.rules
+# External USB-NVMe UAS bridge tuning (e.g. ASMedia ASM2362 / Samsung Portable SSD bridges):
+# 1. Enable SCSI UNMAP (TRIM) when the bridge advertises LBPU=1 in VPD 0xB2 but leaves LBPME=0 in READ CAPACITY(16).
+ACTION=="add|change", SUBSYSTEM=="scsi_disk", ATTRS{idVendor}=="04e8", ATTRS{idProduct}=="4001", ATTR{provisioning_mode}="unmap"
+ACTION=="add|change", SUBSYSTEM=="scsi_disk", ATTRS{idVendor}=="04e8", ATTRS{idProduct}=="61fb", ATTR{provisioning_mode}="unmap"
+
+# 2. Cap blk-mq scheduler nr_requests under mq-deadline so sustained writes do not trigger
+#    30-tag UAS command-queue timeouts during SSD TLC cache folding.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd*[!0-9]", ATTRS{idVendor}=="04e8", ATTRS{idProduct}=="4001", ATTR{queue/scheduler}="mq-deadline", ATTR{queue/nr_requests}="8"
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd*[!0-9]", ATTRS{idVendor}=="04e8", ATTRS{idProduct}=="61fb", ATTR{queue/scheduler}="mq-deadline", ATTR{queue/nr_requests}="8"

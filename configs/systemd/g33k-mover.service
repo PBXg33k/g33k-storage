@@ -1,0 +1,12 @@
+[Unit]
+Description=g33k-storage Tiering Waterfall Mover & Bees Safety Guard
+After=local-fs.target remote-fs.target mnt-storage.mount
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/local/bin/g33k-storage bees-guard --config /etc/g33k-storage/config.yaml --enforce
+ExecStart=/usr/local/bin/g33k-storage run --config /etc/g33k-storage/config.yaml
+ExecStartPost=-/usr/local/bin/g33k-storage sync-critical --config /etc/g33k-storage/config.yaml
+ExecStopPost=-/sbin/fstrim /mnt/usb-ssd
+Nice=15
+IOSchedulingClass=idle

@@ -1,0 +1,244 @@
+# g33k-storage reference 5-tier configuration ("nas01" pseudo homelab setup)
+merged_mount: /mnt/storage
+database_path: /mnt/nvme-hot/.g33k-storage/state.db
+lock_path: /run/g33k-storage/mover.lock
+
+mergerfs:
+  passthrough_io: rw
+  create_policy: ff
+  min_free_space: 150G
+  move_on_enospc: "true"
+  cache_files: partial
+
+# N-way replication of small critical host & encryption configs into `<mount_point>/.critical-replica/<source-path>`
+# (0700 root-only permissions, outside `/storage` so containers/NFS shares cannot read it) across every healthy
+# local Btrfs pool (`nvme-hot`, `sata-ssd`, `usb-ssd`, `nas-iscsi` — skipping JuiceFS S3 and skipping whichever
+# pool the source already resides on).
+critical_sync:
+  enabled: true
+  replica_dir_name: .critical-replica
+  sources:
+    - /etc/juicefs
+    - /etc/g33k-storage
+    - /etc/fstab
+    - /etc/bees
+    - /etc/udev/rules.d
+    - /etc/sysctl.d
+    - /etc/systemd/system
+    - /etc/iscsi
+    - /etc/exports
+
+tiers:
+  # Tier 0: Primary NVMe RAID1 ingest & low-latency metadata/database tier (required at boot)
+  - id: nvme-hot
+    rank: 0
+    mount_point: /mnt/nvme-hot
+    storage_root: /mnt/nvme-hot/storage
+    fs_type: btrfs
+    read_only: false
+    optional: false
+    require_mount_point: true
+    mergerfs_mode: RW
+    high_watermark_pct: 82.0
+    low_watermark_pct: 72.0
+    min_free_bytes: 150GiB
+    min_unallocated_pct: 5.0
+
+  # Tier 1: Internal SATA SSD Btrfs pool for warm libraries & promoted series/movies (required at boot)
+  - id: sata-ssd
+    rank: 1
+    mount_point: /mnt/sata-ssd
+    storage_root: /mnt/sata-ssd/storage
+    fs_type: btrfs
+    read_only: false
+    optional: false
+    require_mount_point: true
+    mergerfs_mode: RW
+    high_watermark_pct: 88.0
+    low_watermark_pct: 82.0
+    min_free_bytes: 400GiB
+    bees_unit: beesd@11111111-2222-3333-4444-555555555555.service
+    min_unallocated_pct: 5.0
+
+  # Tier 2: External USB 3.2 SSD Btrfs pool (optional at boot; attached live by g33k-mergerfs-sync)
+  - id: usb-ssd
+    rank: 2
+    mount_point: /mnt/usb-ssd
+    storage_root: /mnt/usb-ssd/storage
+    fs_type: btrfs
+    read_only: false
+    optional: true
+    require_mount_point: true
+    mergerfs_mode: RW
+    high_watermark_pct: 88.0
+    low_watermark_pct: 82.0
+    min_free_bytes: 400GiB
+    bees_unit: beesd@66666666-7777-8888-9999-aaaaaaaaaaaa.service
+    min_unallocated_pct: 5.0
+
+  # Tier 3: iSCSI / SAS NAS rotational HDD Btrfs pool (optional at boot; beesd intentionally disabled on HDDs)
+  - id: nas-iscsi
+    rank: 3
+    mount_point: /mnt/nas-iscsi
+    storage_root: /mnt/nas-iscsi/storage
+    fs_type: btrfs
+    read_only: false
+    optional: true
+    require_mount_point: true
+    mergerfs_mode: RW
+    high_watermark_pct: 90.0
+    low_watermark_pct: 82.0
+    min_free_bytes: 500GiB
+    min_unallocated_pct: 5.0
+
+  # Tier 4: Encrypted JuiceFS S3 cloud archive (`NC` = NoCreate for live app writes; mover uploads cold files sequentially)
+  #
+  # `mergerfs_mode`:
+  #   - NC (Recommended default): Apps can read, rename, chmod, and delete archived files transparently through
+  #     /mnt/storage, while new writes land on local Tiers 0-3 and cold files are uploaded sequentially by `g33k-storage run`.
+  #   - RW (WARNING — WAN write-churn trade-off): Allows MergerFS to fall back to S3 for new file creation if ALL
+  #     local Tiers 0-3 simultaneously drop below `mergerfs.min_free_space`, which can cause torrent/unpacker clients
+  #     to write random small chunks directly over WAN.
+  - id: s3-archive
+    rank: 4
+    mount_point: /mnt/juicefs/s3-archive
+    storage_root: /mnt/juicefs/s3-archive/storage
+    fs_type: juicefs
+    read_only: false
+    optional: true
+    require_mount_point: true
+    mergerfs_mode: NC
+    high_watermark_pct: 95.0
+    low_watermark_pct: 90.0
+    min_free_bytes: 500GiB
+
+  # Optional legacy read-only JuiceFS archive (`RO` = zero WAN re-upload while unifying historical cloud buckets)
+  - id: s3-legacy-ro
+    rank: 4
+    mount_point: /mnt/juicefs/s3-legacy
+    storage_root: /mnt/juicefs/s3-legacy/storage
+    fs_type: juicefs
+    read_only: true
+    optional: true
+    require_mount_point: true
+    mergerfs_mode: RO
+
+# Rules evaluated top-to-bottom (first match wins).
+# Across fields on a single rule (`path_prefixes`, `extensions`, `max_size_bytes`), matching is logical AND.
+# Within a list (`path_prefixes` or `extensions`), matching is logical OR.
+rules:
+  - name: pin-small-random-io-collections
+    path_prefixes:
+      - ebooks/
+      - audiobooks/metadata/
+    min_tier_rank: 0
+    max_tier_rank: 1
+
+  - name: pin-photo-catalog-cache
+    path_prefixes:
+      - photos/catalog-cache/
+    min_tier_rank: 0
+    max_tier_rank: 1
+
+  - name: allow-photo-videos-to-s3
+    path_prefixes:
+      - photos/
+    extensions:
+      - .webm
+      - .mp4
+      - .mkv
+      - .avi
+      - .mov
+      - .m4v
+    min_tier_rank: 0
+    max_tier_rank: 4
+
+  - name: pin-photos-to-local-storage
+    path_prefixes:
+      - photos/
+    min_tier_rank: 0
+    max_tier_rank: 3
+
+  - name: keep-sidecars-and-artwork-on-flash
+    extensions:
+      - .nfo
+      - .srt
+      - .ass
+      - .ssa
+      - .sub
+      - .idx
+      - .jpg
+      - .jpeg
+      - .png
+      - .webp
+      - .epub
+      - .cbz
+      - .cbr
+    max_size_bytes: 64MiB
+    min_tier_rank: 0
+    max_tier_rank: 1
+
+  - name: keep-active-downloads-fast
+    path_prefixes:
+      - downloads/
+    min_tier_rank: 0
+    max_tier_rank: 2
+
+  - name: cold-backups-off-hot-ssd
+    path_prefixes:
+      - backups/
+    min_tier_rank: 2
+    max_tier_rank: 4
+
+heat:
+  # Exponentially Weighted Moving Average (EWMA) read-heat decay:
+  # Each real file read adds +1.0 to its heat score, decaying by 50% every half_life_hours.
+  half_life_hours: 168.0          # 7 days: score halves every week without reads
+  flush_interval_sec: 5
+  promote_score_threshold: 3.0    # >=3 real reads promotes from Tier >=2 to Tier 1 (sata-ssd)
+  hot_score_threshold: 6.0        # >=6 real reads promotes to Tier 0 (nvme-hot)
+  promote_target_rank: 1          # Default warm tier (1 = sata-ssd) for promoted files
+
+  # Parent-folder sliding lookahead pre-staging on cold tiers (rank >= 2):
+  # Once a folder's read score crosses `prestage_season_threshold` (e.g. watching ~5 episodes of `Season 01/`),
+  # g33k-storage promotes ONLY the next `prestage_lookahead_count` unread episodes after the watch cursor.
+  prestage_season_threshold: 4.5
+  prestage_lookahead_count: 6
+  prestage_cross_season: false
+
+  ignore_comms:
+    - bees
+    - beesd
+    - ffprobe
+    - mediainfo
+    - jdupes
+    - rmlint
+    - duperemove
+    - rsync
+    - btrfs
+    - g33k-storage
+    - find
+    - du
+    - diskover
+  ignore_cgroup_substrings:
+    - tdarr
+    - transcode-worker
+
+mover:
+  min_file_age_minutes: 60
+  # Minimum idle days before demotion (automatically bypassed just enough to restore
+  # min_free_bytes if burst writes push free space below a tier's min_free_bytes floor):
+  min_demote_idle_days:
+    0: 7      # Tier 0 (NVMe) -> Tier 1 (SATA SSD) after >=7d idle
+    1: 30     # Tier 1 (SATA SSD) -> Tier 2 (USB SSD) after >=30d idle
+    2: 90     # Tier 2 (USB SSD) -> Tier 3 (iSCSI HDD) after >=90d idle
+    3: 180    # Tier 3 (iSCSI HDD) -> Tier 4 (JuiceFS S3) after >=180d idle
+  max_bytes_per_run: 500GiB
+  verify_blake3: true
+  pause_bees_during_move: true
+  skip_extensions:
+    - .part
+    - .!qb
+    - .tmp
+    - .aria2
+    - .crdownload

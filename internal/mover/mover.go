@@ -1,0 +1,512 @@
+package mover
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/dustin/go-humanize"
+	"github.com/PBXg33k/g33k-storage/internal/btrfs"
+	"github.com/PBXg33k/g33k-storage/internal/config"
+	"github.com/PBXg33k/g33k-storage/internal/planner"
+	"github.com/PBXg33k/g33k-storage/internal/store"
+	"golang.org/x/sys/unix"
+	"lukechampine.com/blake3"
+)
+
+type devIno struct {
+	dev uint64
+	ino uint64
+}
+
+type Summary struct {
+	Attempted    int
+	Succeeded    int
+	SkippedOpen  int
+	SkippedOther int
+	Failed       int
+	BytesMoved   uint64
+}
+
+var tmpSeq uint64
+
+func Execute(ctx context.Context, cfg *config.Config, st *store.Store, plan *planner.Plan, dryRun bool) (*Summary, error) {
+	sum := &Summary{}
+	if len(plan.Moves) == 0 {
+		return sum, nil
+	}
+
+	if !dryRun {
+		lockFile, err := acquireLock(cfg.LockPath)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			_ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
+			_ = lockFile.Close()
+		}()
+	}
+
+	tiersByID := make(map[string]config.TierConfig, len(cfg.Tiers))
+	for _, t := range cfg.Tiers {
+		tiersByID[t.ID] = t
+	}
+
+	if !dryRun {
+		sweepStaleTempFiles(cfg)
+	}
+
+	openSet := scanOpenInodes()
+
+	var pausedBees []string
+	if !dryRun && cfg.Mover.PauseBeesDuringMove {
+		pausedBees = pauseActiveBees(cfg)
+		defer resumeBees(pausedBees)
+	}
+
+	buf := make([]byte, 4*1024*1024) // 4 MiB streaming buffer
+	for _, op := range plan.Moves {
+		select {
+		case <-ctx.Done():
+			return sum, ctx.Err()
+		default:
+		}
+
+		sum.Attempted++
+		srcTier, okSrc := tiersByID[op.SrcTierID]
+		dstTier, okDst := tiersByID[op.DstTierID]
+		if !okSrc || !okDst || dstTier.ReadOnly {
+			sum.SkippedOther++
+			continue
+		}
+
+		if openSet[devIno{dev: op.Group.Dev, ino: op.Group.Ino}] {
+			log.Printf("[mover] SKIP open file (%s -> %s): %s", op.SrcTierID, op.DstTierID, op.Group.RelPaths[0])
+			sum.SkippedOpen++
+			continue
+		}
+
+		if dryRun {
+			log.Printf("[mover] DRY-RUN %s (%s -> %s, %s): %s [%s]",
+				op.Kind, op.SrcTierID, op.DstTierID,
+				humanize.IBytes(uint64(op.Group.Size)),
+				strings.Join(op.Group.RelPaths, " + "), op.Reason)
+			sum.Succeeded++
+			sum.BytesMoved += uint64(op.Group.Size)
+			continue
+		}
+
+		digestHex, err := moveInodeGroup(ctx, cfg, srcTier, dstTier, op, buf)
+		if err != nil {
+			log.Printf("[mover] ERROR moving %s (%s -> %s): %v", op.Group.RelPaths[0], op.SrcTierID, op.DstTierID, err)
+			sum.Failed++
+			continue
+		}
+
+		sum.Succeeded++
+		sum.BytesMoved += uint64(op.Group.Size)
+
+		if st != nil {
+			for _, rp := range op.Group.RelPaths {
+				if !op.RescueReadOnly {
+					_ = st.DeleteHash(op.SrcTierID, rp)
+				}
+				if digestHex != "" {
+					mtimeNs := op.Group.MtimeSec*1e9 + op.Group.MtimeNsec
+					_ = st.UpsertHash(store.HashRecord{
+						TierID:  op.DstTierID,
+						RelPath: rp,
+						Size:    op.Group.Size,
+						MtimeNs: mtimeNs,
+						Blake3:  digestHex,
+					})
+				}
+				_ = st.RecordMove(string(op.Kind), rp, op.SrcTierID, op.DstTierID, op.Group.Size, digestHex)
+			}
+		}
+
+		log.Printf("[mover] OK %s %s -> %s (%s): %s",
+			op.Kind, op.SrcTierID, op.DstTierID,
+			humanize.IBytes(uint64(op.Group.Size)),
+			strings.Join(op.Group.RelPaths, " + "))
+	}
+
+	return sum, nil
+}
+
+func moveInodeGroup(
+	ctx context.Context,
+	cfg *config.Config,
+	srcTier, dstTier config.TierConfig,
+	op planner.MoveOp,
+	buf []byte,
+) (string, error) {
+	primaryRel := filepath.FromSlash(op.Group.RelPaths[0])
+	if srcTier.RequiresMountPoint() {
+		if err := btrfs.VerifyMountPoint(srcTier.MountPoint); err != nil {
+			return "", fmt.Errorf("source tier %s unmounted: %w", srcTier.ID, err)
+		}
+	}
+	if dstTier.RequiresMountPoint() {
+		if err := btrfs.VerifyMountPoint(dstTier.MountPoint); err != nil {
+			return "", fmt.Errorf("destination tier %s unmounted: %w", dstTier.ID, err)
+		}
+	}
+	srcPrimary := filepath.Join(srcTier.StorageRoot, primaryRel)
+	dstPrimary := filepath.Join(dstTier.StorageRoot, primaryRel)
+
+	// Guard: never overwrite an unexpected existing file on destination
+	if _, err := os.Lstat(dstPrimary); err == nil {
+		return "", fmt.Errorf("destination already exists: %s", dstPrimary)
+	}
+
+	srcInfoBefore, err := os.Lstat(srcPrimary)
+	if err != nil {
+		return "", fmt.Errorf("stat source: %w", err)
+	}
+	if !srcInfoBefore.Mode().IsRegular() {
+		return "", fmt.Errorf("source not regular file: %s", srcPrimary)
+	}
+
+	if err := ensureParentDirs(srcTier.StorageRoot, dstTier.StorageRoot, primaryRel); err != nil {
+		return "", fmt.Errorf("mkdir parents: %w", err)
+	}
+
+	seq := atomic.AddUint64(&tmpSeq, 1)
+	tmpName := fmt.Sprintf(".g33k-tmp-%d-%d", os.Getpid(), seq)
+	tmpPath := filepath.Join(filepath.Dir(dstPrimary), tmpName)
+
+	srcFile, err := os.Open(srcPrimary)
+	if err != nil {
+		return "", fmt.Errorf("open source: %w", err)
+	}
+	defer srcFile.Close()
+
+	dstFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, os.FileMode(op.Group.Mode))
+	if err != nil {
+		return "", fmt.Errorf("create temp %s: %w", tmpPath, err)
+	}
+
+	cleanupTmp := true
+	defer func() {
+		_ = dstFile.Close()
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := blake3.New(32, nil)
+	var written int64
+	const fadviseWindow = 32 * 1024 * 1024
+	var lastAdvise int64
+
+	for {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		default:
+		}
+		nr, rerr := srcFile.Read(buf)
+		if nr > 0 {
+			if cfg.Mover.VerifyBlake3 {
+				_, _ = hasher.Write(buf[:nr])
+			}
+			nw, werr := dstFile.Write(buf[:nr])
+			if werr != nil {
+				return "", fmt.Errorf("write temp: %w", werr)
+			}
+			if nw != nr {
+				return "", io.ErrShortWrite
+			}
+			written += int64(nw)
+			if written-lastAdvise >= fadviseWindow {
+				_ = unix.Fadvise(int(srcFile.Fd()), lastAdvise, written-lastAdvise, unix.FADV_DONTNEED)
+				_ = unix.Fadvise(int(dstFile.Fd()), lastAdvise, written-lastAdvise, unix.FADV_DONTNEED)
+				lastAdvise = written
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return "", fmt.Errorf("read source: %w", rerr)
+		}
+	}
+
+	// Verify source did not change while copying
+	srcInfoAfter, err := srcFile.Stat()
+	if err != nil {
+		return "", fmt.Errorf("restat source: %w", err)
+	}
+	stAfter, ok := srcInfoAfter.Sys().(*syscall.Stat_t)
+	if !ok || srcInfoAfter.Size() != written || stAfter.Mtim.Sec != op.Group.MtimeSec || stAfter.Mtim.Nsec != op.Group.MtimeNsec {
+		return "", fmt.Errorf("source modified during copy (%s)", srcPrimary)
+	}
+
+	digestHex := ""
+	if cfg.Mover.VerifyBlake3 {
+		srcSum := hasher.Sum(nil)
+		digestHex = hex.EncodeToString(srcSum)
+	}
+
+	// Best-effort ownership preservation (succeeds as root)
+	_ = dstFile.Chown(int(op.Group.Uid), int(op.Group.Gid))
+	_ = dstFile.Chmod(os.FileMode(op.Group.Mode))
+
+	if err := dstFile.Sync(); err != nil {
+		return "", fmt.Errorf("fsync temp: %w", err)
+	}
+	_ = unix.Fadvise(int(srcFile.Fd()), 0, 0, unix.FADV_DONTNEED)
+	_ = unix.Fadvise(int(dstFile.Fd()), 0, 0, unix.FADV_DONTNEED)
+	if err := dstFile.Close(); err != nil {
+		return "", fmt.Errorf("close temp: %w", err)
+	}
+
+	// Optional read-back BLAKE3 verification on destination before rename
+	if cfg.Mover.VerifyBlake3 {
+		dstDigest, err := hashFile(tmpPath, buf)
+		if err != nil {
+			return "", fmt.Errorf("verify destination hash: %w", err)
+		}
+		if dstDigest != digestHex {
+			return "", fmt.Errorf("BLAKE3 mismatch after copy: src=%s dst=%s", digestHex, dstDigest)
+		}
+	}
+
+	// Restore exact timestamps on temp file prior to atomic rename
+	ts := []unix.Timespec{
+		{Sec: op.Group.AtimeSec, Nsec: op.Group.AtimeNsec},
+		{Sec: op.Group.MtimeSec, Nsec: op.Group.MtimeNsec},
+	}
+	_ = unix.UtimesNanoAt(unix.AT_FDCWD, tmpPath, ts, unix.AT_SYMLINK_NOFOLLOW)
+
+	if err := os.Rename(tmpPath, dstPrimary); err != nil {
+		return "", fmt.Errorf("atomic rename %s -> %s: %w", tmpPath, dstPrimary, err)
+	}
+	cleanupTmp = false
+	fsyncDir(filepath.Dir(dstPrimary))
+
+	// Recreate any hardlink siblings on destination tier before removing sources
+	var createdSiblings []string
+	for _, sibSlash := range op.Group.RelPaths[1:] {
+		sibRel := filepath.FromSlash(sibSlash)
+		dstSib := filepath.Join(dstTier.StorageRoot, sibRel)
+		if err := ensureParentDirs(srcTier.StorageRoot, dstTier.StorageRoot, sibRel); err != nil {
+			rollbackDestinations(dstPrimary, createdSiblings)
+			return "", fmt.Errorf("mkdir sibling parent: %w", err)
+		}
+		if err := os.Link(dstPrimary, dstSib); err != nil {
+			rollbackDestinations(dstPrimary, createdSiblings)
+			return "", fmt.Errorf("hardlink sibling %s -> %s: %w", dstPrimary, dstSib, err)
+		}
+		createdSiblings = append(createdSiblings, dstSib)
+		fsyncDir(filepath.Dir(dstSib))
+	}
+
+	if op.RescueReadOnly {
+		log.Printf("[mover] RESCUED hot file from read-only tier %s -> %s (shadowed source kept on RO tier until repaired): %s",
+			op.SrcTierID, op.DstTierID, primaryRel)
+		return digestHex, nil
+	}
+
+	// Remove source paths only after every destination link is safely synced
+	for _, rpSlash := range op.Group.RelPaths {
+		srcP := filepath.Join(srcTier.StorageRoot, filepath.FromSlash(rpSlash))
+		if err := os.Remove(srcP); err != nil && !os.IsNotExist(err) {
+			log.Printf("[mover] warning: remove source %s after verified copy: %v", srcP, err)
+		} else {
+			pruneEmptyParents(srcTier.StorageRoot, filepath.Dir(srcP))
+		}
+	}
+
+	return digestHex, nil
+}
+
+func hashFile(path string, buf []byte) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := blake3.New(32, nil)
+	if _, err := io.CopyBuffer(h, f, buf); err != nil {
+		return "", err
+	}
+	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func rollbackDestinations(primary string, siblings []string) {
+	for _, s := range siblings {
+		_ = os.Remove(s)
+	}
+	_ = os.Remove(primary)
+}
+
+func ensureParentDirs(srcRoot, dstRoot, relPath string) error {
+	dirRel := filepath.Dir(relPath)
+	if dirRel == "." || dirRel == "" {
+		return os.MkdirAll(dstRoot, 0o755)
+	}
+	parts := strings.Split(dirRel, string(filepath.Separator))
+	curSrc := srcRoot
+	curDst := dstRoot
+	if err := os.MkdirAll(curDst, 0o755); err != nil {
+		return err
+	}
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		curSrc = filepath.Join(curSrc, p)
+		curDst = filepath.Join(curDst, p)
+		if _, err := os.Stat(curDst); err == nil {
+			continue
+		}
+		mode := os.FileMode(0o755)
+		uid, gid := -1, -1
+		if stInfo, err := os.Stat(curSrc); err == nil {
+			mode = stInfo.Mode().Perm()
+			if st, ok := stInfo.Sys().(*syscall.Stat_t); ok {
+				uid = int(st.Uid)
+				gid = int(st.Gid)
+			}
+		}
+		if err := os.Mkdir(curDst, mode); err != nil && !os.IsExist(err) {
+			return err
+		}
+		if uid >= 0 && gid >= 0 {
+			_ = os.Chown(curDst, uid, gid)
+		}
+	}
+	return nil
+}
+
+func pruneEmptyParents(stopRoot, dir string) {
+	stopClean := filepath.Clean(stopRoot)
+	cur := filepath.Clean(dir)
+	for cur != stopClean && strings.HasPrefix(cur, stopClean+string(filepath.Separator)) {
+		if err := os.Remove(cur); err != nil {
+			return
+		}
+		cur = filepath.Dir(cur)
+	}
+}
+
+func fsyncDir(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
+}
+
+func acquireLock(lockPath string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		return nil, fmt.Errorf("mkdir lock dir: %w", err)
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open lock %s: %w", lockPath, err)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("another g33k-storage mover/bees task holds %s: %w", lockPath, err)
+	}
+	_ = f.Truncate(0)
+	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+	return f, nil
+}
+
+func sweepStaleTempFiles(cfg *config.Config) {
+	cutoff := time.Now().Add(-30 * time.Minute)
+	for _, t := range cfg.Tiers {
+		if t.ReadOnly {
+			continue
+		}
+		if t.RequiresMountPoint() {
+			if err := btrfs.VerifyMountPoint(t.MountPoint); err != nil {
+				continue
+			}
+		}
+		_ = filepath.WalkDir(t.StorageRoot, func(path string, d os.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			if strings.HasPrefix(d.Name(), ".g33k-tmp-") {
+				if info, ierr := d.Info(); ierr == nil && info.ModTime().Before(cutoff) {
+					log.Printf("[mover] sweeping stale temp file %s", path)
+					_ = os.Remove(path)
+				}
+			}
+			return nil
+		})
+	}
+}
+
+// scanOpenInodes walks /proc/[0-9]*/fd once to identify all currently open regular-file (dev, ino) pairs.
+func scanOpenInodes() map[devIno]bool {
+	open := make(map[devIno]bool, 512)
+	selfPID := strconv.Itoa(os.Getpid())
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return open
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid := e.Name()
+		if pid == selfPID || pid[0] < '0' || pid[0] > '9' {
+			continue
+		}
+		fdDir := "/proc/" + pid + "/fd"
+		fds, err := os.ReadDir(fdDir)
+		if err != nil {
+			continue
+		}
+		for _, fd := range fds {
+			var st syscall.Stat_t
+			if err := syscall.Stat(fdDir+"/"+fd.Name(), &st); err == nil {
+				if (st.Mode & syscall.S_IFMT) == syscall.S_IFREG {
+					open[devIno{dev: st.Dev, ino: st.Ino}] = true
+				}
+			}
+		}
+	}
+	return open
+}
+
+func pauseActiveBees(cfg *config.Config) []string {
+	var paused []string
+	for _, t := range cfg.Tiers {
+		if t.BeesUnit == "" {
+			continue
+		}
+		if exec.Command("systemctl", "is-active", "--quiet", t.BeesUnit).Run() == nil {
+			log.Printf("[mover] pausing %s while moving extents", t.BeesUnit)
+			if err := exec.Command("systemctl", "stop", t.BeesUnit).Run(); err == nil {
+				paused = append(paused, t.BeesUnit)
+			}
+		}
+	}
+	return paused
+}
+
+func resumeBees(units []string) {
+	for _, u := range units {
+		log.Printf("[mover] resuming %s", u)
+		_ = exec.Command("systemctl", "start", u).Run()
+	}
+}

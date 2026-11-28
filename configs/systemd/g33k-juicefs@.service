@@ -1,0 +1,23 @@
+[Unit]
+Description=g33k-storage JuiceFS Archive Mount (%i)
+Documentation=https://github.com/PBXg33k/g33k-storage
+After=network-online.target mnt-nvme\x2dhot.mount
+Wants=network-online.target
+RequiresMountsFor=/mnt/nvme-hot
+
+[Service]
+Type=forking
+RemainAfterExit=yes
+User=storage
+Group=storage
+WorkingDirectory=/etc/juicefs/%i
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+ExecStartPre=+/bin/bash -c 'mkdir -p /mnt/juicefs/%i; if ! mountpoint -q /mnt/juicefs/%i; then chattr -i /mnt/juicefs/%i 2>/dev/null || true; chown storage:storage /mnt/juicefs/%i; chmod 0755 /mnt/juicefs/%i; fi'
+ExecStart=/bin/bash -c 'if mountpoint -q /mnt/juicefs/%i; then exit 0; fi; exec ./mount.sh'
+ExecStartPost=+-/usr/local/bin/g33k-storage mergerfs sync --config /etc/g33k-storage/config.yaml
+ExecStop=/bin/bash -c 'if mountpoint -q /mnt/juicefs/%i; then /usr/local/bin/juicefs umount /mnt/juicefs/%i || fusermount3 -u /mnt/juicefs/%i; fi'
+Restart=on-failure
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target

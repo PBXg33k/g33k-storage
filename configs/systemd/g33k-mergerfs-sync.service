@@ -1,0 +1,13 @@
+[Unit]
+Description=g33k-storage Live MergerFS Branch Sync (Omit Unmounted Optional Tiers / Re-Attach Late Mounts)
+Documentation=https://github.com/PBXg33k/g33k-storage
+After=mnt-storage.mount mnt-usb\x2dssd.mount mnt-nas\x2discsi.mount g33k-juicefs@s3-archive.service g33k-juicefs@s3-legacy.service
+ConditionPathIsMountPoint=/mnt/storage
+ConditionFileIsExecutable=/usr/local/bin/g33k-storage
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/g33k-storage mergerfs sync --config /etc/g33k-storage/config.yaml
+
+[Install]
+WantedBy=mnt-storage.mount mnt-usb\x2dssd.mount mnt-nas\x2discsi.mount
