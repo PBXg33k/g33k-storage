@@ -707,3 +707,291 @@ func TestSystemdEscapingAndUnmountedTierGuard(t *testing.T) {
 		t.Fatalf("expected unmounted nas-iscsi tier marked Missing with 0 moves into it, got tier=%+v moves=%+v", plan.Tiers[1], plan.Moves)
 	}
 }
+
+func TestTargetFilterValidation(t *testing.T) {
+	cfg := &config.Config{
+		Tiers: []config.TierConfig{
+			{ID: "nvme-hot", Rank: 0, MountPoint: "/mnt/nvme-hot", FSType: "btrfs"},
+			{ID: "sata-ssd", Rank: 1, MountPoint: "/mnt/sata-ssd", FSType: "btrfs"},
+			{ID: "usb-ssd", Rank: 2, MountPoint: "/mnt/usb-ssd", FSType: "btrfs"},
+			{ID: "nas-iscsi", Rank: 3, MountPoint: "/mnt/nas-iscsi", FSType: "btrfs"},
+			{ID: "s3-archive", Rank: 4, MountPoint: "/mnt/juicefs/s3-archive", FSType: "juicefs"},
+			{ID: "s3-legacy-ro", Rank: 4, MountPoint: "/mnt/juicefs/s3-legacy", FSType: "juicefs", ReadOnly: true},
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) --max-tier by tier ID resolves to that tier's rank (3)
+	f1, err := planner.ParseTargetFilter(cfg, "nas-iscsi", nil, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error for --max-tier nas-iscsi: %v", err)
+	}
+	if f1.MaxTierRank == nil || *f1.MaxTierRank != 3 {
+		t.Fatalf("expected MaxTierRank=3, got %+v", f1.MaxTierRank)
+	}
+	if got := strings.Join(f1.ActiveTierIDs(cfg), ","); got != "nvme-hot,sata-ssd,usb-ssd,nas-iscsi" {
+		t.Fatalf("unexpected active tiers: %s", got)
+	}
+
+	// 2) --exclude-tiers by rank (4) resolves both s3-archive and s3-legacy-ro
+	f2, err := planner.ParseTargetFilter(cfg, "", nil, []string{"4"}, nil)
+	if err != nil {
+		t.Fatalf("unexpected error for --exclude-tiers 4: %v", err)
+	}
+	if got := strings.Join(f2.ExcludeTiers, ","); got != "s3-archive,s3-legacy-ro" {
+		t.Fatalf("expected ExcludeTiers=s3-archive,s3-legacy-ro, got %s", got)
+	}
+
+	// 3) Unknown tier ID or rank must fail strictly
+	if _, err := planner.ParseTargetFilter(cfg, "s3-typo", nil, nil, nil); err == nil {
+		t.Fatalf("expected error for unknown --max-tier")
+	}
+	if _, err := planner.ParseTargetFilter(cfg, "-1", nil, nil, nil); err == nil {
+		t.Fatalf("expected error for negative --max-tier")
+	}
+	if _, err := planner.ParseTargetFilter(cfg, "", nil, []string{"s3_archive"}, nil); err == nil {
+		t.Fatalf("expected error for unknown --exclude-tiers")
+	}
+	if _, err := planner.ParseTargetFilter(cfg, "", nil, []string{"9"}, nil); err == nil {
+		t.Fatalf("expected error for nonexistent rank in --exclude-tiers")
+	}
+	if _, err := planner.ParseTargetFilter(cfg, "", nil, []string{""}, nil); err == nil {
+		t.Fatalf("expected error for empty --exclude-tiers flag")
+	}
+
+	// 4) Contradictory or read-only-only --target-tiers must fail strictly
+	if _, err := planner.ParseTargetFilter(cfg, "", nil, []string{"s3-archive"}, []string{"s3-archive"}); err == nil {
+		t.Fatalf("expected error when --target-tiers only names an excluded tier")
+	}
+	if _, err := planner.ParseTargetFilter(cfg, "", nil, nil, []string{"s3-legacy-ro"}); err == nil {
+		t.Fatalf("expected error when --target-tiers only names a read-only tier")
+	}
+}
+
+func TestTargetFilterIsolatesBrokenJuiceFSAndAllowsNVMeDemotion(t *testing.T) {
+	setup := func(t *testing.T) (*config.Config, *store.Store, string, string, string, string, string) {
+		t.Helper()
+		root := t.TempDir()
+		t0 := filepath.Join(root, "nvme-hot")
+		t1 := filepath.Join(root, "sata-ssd")
+		t2 := filepath.Join(root, "usb-ssd")
+		t3 := filepath.Join(root, "nas-iscsi")
+		t4 := filepath.Join(root, "s3-archive")
+		for _, d := range []string{t0, t1, t2, t3, t4} {
+			if err := os.MkdirAll(filepath.Join(d, "storage/media/movies"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		old := time.Now().Add(-200 * 24 * time.Hour)
+
+		// Cold file on nvme-hot (above watermark -> needs demotion!)
+		nvmeCold := filepath.Join(t0, "storage/media/movies/NVMeCold.mkv")
+		if err := os.WriteFile(nvmeCold, []byte("nvme-cold-payload-needs-demotion"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(nvmeCold, old, old)
+
+		// Cold file on nas-iscsi (also above watermark -> would normally demote to s3-archive and eat max_bytes_per_run or error!)
+		iscsiCold := filepath.Join(t3, "storage/media/movies/ISCSICold.mkv")
+		if err := os.WriteFile(iscsiCold, []byte("iscsi-cold-payload-would-go-to-s3"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(iscsiCold, old, old)
+
+		// Hot file on broken s3-archive (would normally trigger Pass 3 promotion reading from broken S3!)
+		s3Hot := filepath.Join(t4, "storage/media/movies/S3Hot.mkv")
+		if err := os.WriteFile(s3Hot, []byte("s3-hot-payload-on-broken-juicefs"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(s3Hot, old, old)
+
+		// Stale temp file on broken s3-archive (must NOT be touched/swept when s3-archive is filtered out!)
+		staleTmp := filepath.Join(t4, "storage/.g33k-tmp-99999-1")
+		if err := os.WriteFile(staleTmp, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(staleTmp, old, old)
+
+		dbPath := filepath.Join(root, "state.db")
+		st, err := store.Open(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		if err := st.RecordReadBatch([]store.ReadEvent{
+			{TierID: "s3-archive", RelPath: "media/movies/S3Hot.mkv", RelDir: "media/movies", Count: 6},
+		}, time.Now().Unix(), 168.0); err != nil {
+			t.Fatal(err)
+		}
+
+		reqFalse := false
+		cfg := &config.Config{
+			DatabasePath: dbPath,
+			LockPath:     filepath.Join(root, "mover.lock"),
+			Tiers: []config.TierConfig{
+				{ID: "nvme-hot", Rank: 0, MountPoint: t0, StorageRoot: filepath.Join(t0, "storage"), FSType: "btrfs", RequireMountPoint: &reqFalse, HighWatermarkPct: 80, LowWatermarkPct: 70},
+				{ID: "sata-ssd", Rank: 1, MountPoint: t1, StorageRoot: filepath.Join(t1, "storage"), FSType: "btrfs", RequireMountPoint: &reqFalse, HighWatermarkPct: 88, LowWatermarkPct: 80},
+				{ID: "usb-ssd", Rank: 2, MountPoint: t2, StorageRoot: filepath.Join(t2, "storage"), FSType: "btrfs", RequireMountPoint: &reqFalse, HighWatermarkPct: 88, LowWatermarkPct: 80},
+				{ID: "nas-iscsi", Rank: 3, MountPoint: t3, StorageRoot: filepath.Join(t3, "storage"), FSType: "btrfs", RequireMountPoint: &reqFalse, HighWatermarkPct: 85, LowWatermarkPct: 75},
+				{ID: "s3-archive", Rank: 4, MountPoint: t4, StorageRoot: filepath.Join(t4, "storage"), FSType: "juicefs", RequireMountPoint: &reqFalse, HighWatermarkPct: 95, LowWatermarkPct: 90},
+			},
+			Heat: config.HeatConfig{
+				HalfLifeHours:         168,
+				PromoteScoreThreshold: 3.0,
+				HotScoreThreshold:     6.0,
+				PromoteTargetRank:     1,
+			},
+			Mover: config.MoverConfig{
+				MinFileAgeMinutes: 10,
+				MinDemoteIdleDays: map[int]float64{0: 7, 1: 30, 2: 90, 3: 180},
+				VerifyBlake3:      true,
+			},
+		}
+		if err := cfg.NormalizeAndValidate(); err != nil {
+			t.Fatal(err)
+		}
+		return cfg, st, t0, t1, t2, t3, t4
+	}
+
+	makeInspector := func(t *testing.T, t0, t1, t2, t3, t4 string, forbidTiers ...string) planner.InspectMountFunc {
+		forbid := make(map[string]bool, len(forbidTiers))
+		for _, p := range forbidTiers {
+			forbid[p] = true
+		}
+		return func(mp, fsType string) (btrfs.Usage, error) {
+			if forbid[mp] {
+				t.Fatalf("filtered-out mountpoint %s must not be inspected", mp)
+			}
+			switch mp {
+			case t0: // nvme-hot above 80% watermark
+				return btrfs.Usage{TotalBytes: 1000, UsedBytes: 830, FreeBytes: 170}, nil
+			case t1: // sata-ssd healthy with space
+				return btrfs.Usage{TotalBytes: 10000, UsedBytes: 2000, FreeBytes: 8000}, nil
+			case t2: // usb-ssd healthy with space
+				return btrfs.Usage{TotalBytes: 10000, UsedBytes: 2000, FreeBytes: 8000}, nil
+			case t3: // nas-iscsi above 85% watermark (wants to demote to s3-archive!)
+				return btrfs.Usage{TotalBytes: 1000, UsedBytes: 890, FreeBytes: 110}, nil
+			default:
+				return btrfs.Usage{TotalBytes: 100000, UsedBytes: 1000, FreeBytes: 99000}, nil
+			}
+		}
+	}
+
+	t.Run("max-tier skips S3 completely and demotes NVMe", func(t *testing.T) {
+		cfg, st, t0, t1, t2, t3, t4 := setup(t)
+		filter, err := planner.ParseTargetFilter(cfg, "3", nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{
+			InspectMount: makeInspector(t, t0, t1, t2, t3, t4, t4),
+			Filter:       filter,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Only NVMeCold.mkv -> sata-ssd should be planned:
+		// - ISCSICold.mkv stays on nas-iscsi (not demoted to s3-archive, and NOT falsely policy-aligned up!)
+		// - S3Hot.mkv is NOT promoted from s3-archive
+		if len(plan.Moves) != 1 {
+			t.Fatalf("expected 1 move (nvme-hot -> sata-ssd), got %d: %+v", len(plan.Moves), plan.Moves)
+		}
+		if plan.Moves[0].SrcTierID != "nvme-hot" || plan.Moves[0].DstTierID != "sata-ssd" {
+			t.Fatalf("unexpected move: %+v", plan.Moves[0])
+		}
+
+		sum, err := mover.Execute(context.Background(), cfg, st, plan, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.Succeeded != 1 || sum.Failed != 0 {
+			t.Fatalf("unexpected mover summary: %+v", sum)
+		}
+		if _, err := os.Stat(filepath.Join(t1, "storage/media/movies/NVMeCold.mkv")); err != nil {
+			t.Fatalf("expected NVMeCold.mkv demoted to sata-ssd: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(t4, "storage/.g33k-tmp-99999-1")); err != nil {
+			t.Fatalf("expected excluded s3-archive not swept by mover: %v", err)
+		}
+	})
+
+	t.Run("exclude-tiers bypasses intermediate and S3 tiers cleanly", func(t *testing.T) {
+		cfg, st, t0, t1, t2, t3, t4 := setup(t)
+		// Exclude sata-ssd, usb-ssd, and s3-archive -> nvme-hot should waterfall straight to nas-iscsi once given headroom
+		filter, err := planner.ParseTargetFilter(cfg, "", nil, []string{"sata-ssd,usb-ssd", "s3-archive"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		inspector := func(mp, fsType string) (btrfs.Usage, error) {
+			if mp == t1 || mp == t2 || mp == t4 {
+				t.Fatalf("excluded tier %s must not be inspected", mp)
+			}
+			if mp == t0 {
+				return btrfs.Usage{TotalBytes: 1000, UsedBytes: 830, FreeBytes: 170}, nil
+			}
+			return btrfs.Usage{TotalBytes: 10000, UsedBytes: 2000, FreeBytes: 8000}, nil
+		}
+
+		plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{
+			InspectMount: inspector,
+			Filter:       filter,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Moves) != 1 || plan.Moves[0].SrcTierID != "nvme-hot" || plan.Moves[0].DstTierID != "nas-iscsi" {
+			t.Fatalf("expected nvme-hot -> nas-iscsi bypassing excluded tiers, got %+v", plan.Moves)
+		}
+		if sum, err := mover.Execute(context.Background(), cfg, st, plan, false); err != nil || sum.Succeeded != 1 || sum.Failed != 0 {
+			t.Fatalf("unexpected mover execution: sum=%+v err=%v", sum, err)
+		}
+		if _, err := os.Stat(filepath.Join(t3, "storage/media/movies/NVMeCold.mkv")); err != nil {
+			t.Fatalf("expected NVMeCold.mkv moved to nas-iscsi: %v", err)
+		}
+	})
+
+	t.Run("include-tiers restricts participating tiers", func(t *testing.T) {
+		cfg, st, t0, t1, t2, t3, t4 := setup(t)
+		filter, err := planner.ParseTargetFilter(cfg, "", []string{"nvme-hot,sata-ssd"}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{
+			InspectMount: makeInspector(t, t0, t1, t2, t3, t4, t2, t3, t4),
+			Filter:       filter,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Moves) != 1 || plan.Moves[0].SrcTierID != "nvme-hot" || plan.Moves[0].DstTierID != "sata-ssd" {
+			t.Fatalf("expected only nvme-hot -> sata-ssd, got %+v", plan.Moves)
+		}
+	})
+
+	t.Run("target-tiers restricts only destinations while keeping sources active", func(t *testing.T) {
+		cfg, st, t0, t1, t2, t3, t4 := setup(t)
+		// Allow moves ONLY into usb-ssd (and exclude broken s3-archive) -> nvme-hot skips sata-ssd and demotes into usb-ssd!
+		filter, err := planner.ParseTargetFilter(cfg, "", nil, []string{"s3-archive"}, []string{"usb-ssd"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{
+			InspectMount: makeInspector(t, t0, t1, t2, t3, t4, t4),
+			Filter:       filter,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Moves) != 1 || plan.Moves[0].SrcTierID != "nvme-hot" || plan.Moves[0].DstTierID != "usb-ssd" {
+			t.Fatalf("expected nvme-hot -> usb-ssd when --target-tiers=usb-ssd, got %+v", plan.Moves)
+		}
+	})
+}

@@ -241,12 +241,18 @@ func runPlan(args []string) {
 	cfgPath := fs.String("config", defaultConfigPath, "Path to config.yaml")
 	asJSON := fs.Bool("json", false, "Emit full plan as JSON")
 	limit := fs.Int("limit", 40, "Max move rows to display in table output")
+	tfFlags := registerTargetFilterFlags(fs)
 	_ = fs.Parse(args)
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		log.Fatalf("config error: %v", err)
 	}
+	filter, err := tfFlags.parse(cfg)
+	if err != nil {
+		log.Fatalf("flag error: %v", err)
+	}
+
 	st, err := openStoreReadOptional(cfg.DatabasePath)
 	if err != nil {
 		log.Printf("note: running stateless plan (DB unavailable: %v)", err)
@@ -255,7 +261,7 @@ func runPlan(args []string) {
 		defer st.Close()
 	}
 
-	plan, err := planner.BuildPlan(cfg, st)
+	plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{Filter: filter})
 	if err != nil {
 		log.Fatalf("plan error: %v", err)
 	}
@@ -265,6 +271,19 @@ func runPlan(args []string) {
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(plan)
 		return
+	}
+
+	if !filter.IsZero() {
+		activeIDs := filter.ActiveTierIDs(cfg)
+		if len(activeIDs) < 2 {
+			fmt.Fprintf(os.Stderr, "WARNING: target filter leaves only %d active tier (%s); cross-tier moves require >=2 active tiers (use --target-tiers to restrict only destination tiers)\n\n",
+				len(activeIDs), strings.Join(activeIDs, ", "))
+		}
+		fmt.Printf("Filter active (%s): active=[%s] allowed_targets=[%s]\n\n",
+			filter.String(),
+			strings.Join(activeIDs, ", "),
+			strings.Join(filter.AllowedTargetTierIDs(cfg), ", "),
+		)
 	}
 
 	if len(plan.DegradedTiers) > 0 {
@@ -310,6 +329,7 @@ func runMover(args []string) {
 	cfgPath := fs.String("config", defaultConfigPath, "Path to config.yaml")
 	dryRun := fs.Bool("dry-run", false, "Log moves without modifying filesystem")
 	maxBytes := fs.String("max-bytes", "", "Override mover.max_bytes_per_run (e.g. 200GiB)")
+	tfFlags := registerTargetFilterFlags(fs)
 	_ = fs.Parse(args)
 
 	cfg, err := config.Load(*cfgPath)
@@ -321,6 +341,22 @@ func runMover(args []string) {
 		if err := cfg.NormalizeAndValidate(); err != nil {
 			log.Fatalf("flag error: %v", err)
 		}
+	}
+	filter, err := tfFlags.parse(cfg)
+	if err != nil {
+		log.Fatalf("flag error: %v", err)
+	}
+	if !filter.IsZero() {
+		activeIDs := filter.ActiveTierIDs(cfg)
+		if len(activeIDs) < 2 {
+			log.Printf("WARNING: target filter leaves only %d active tier (%s); cross-tier moves require >=2 active tiers (use --target-tiers to restrict only destination tiers)",
+				len(activeIDs), strings.Join(activeIDs, ", "))
+		}
+		log.Printf("target filter active (%s): active_tiers=[%s] allowed_targets=[%s]",
+			filter.String(),
+			strings.Join(activeIDs, ", "),
+			strings.Join(filter.AllowedTargetTierIDs(cfg), ", "),
+		)
 	}
 
 	var st *store.Store
@@ -339,7 +375,7 @@ func runMover(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	plan, err := planner.BuildPlan(cfg, st)
+	plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{Filter: filter})
 	if err != nil {
 		log.Fatalf("plan error: %v", err)
 	}
@@ -657,6 +693,37 @@ func runBeesGuard(args []string) {
 	if unsafeCount > 0 && !*enforce {
 		os.Exit(2)
 	}
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
+type targetFilterFlags struct {
+	maxTier      *string
+	includeTiers stringSliceFlag
+	excludeTiers stringSliceFlag
+	targetTiers  stringSliceFlag
+}
+
+func registerTargetFilterFlags(fs *flag.FlagSet) *targetFilterFlags {
+	f := &targetFilterFlags{}
+	f.maxTier = fs.String("max-tier", "", "Maximum tier rank or tier ID to include (e.g. 3 or nas-iscsi); higher-ranked tiers are skipped")
+	fs.Var(&f.includeTiers, "include-tiers", "Comma-separated tier IDs or ranks to include in run (repeatable)")
+	fs.Var(&f.excludeTiers, "exclude-tiers", "Comma-separated tier IDs or ranks to exclude from run (repeatable)")
+	fs.Var(&f.targetTiers, "target-tiers", "Comma-separated destination tier IDs or ranks allowed to receive moves (repeatable)")
+	return f
+}
+
+func (f *targetFilterFlags) parse(cfg *config.Config) (planner.TargetFilter, error) {
+	return planner.ParseTargetFilter(cfg, *f.maxTier, f.includeTiers, f.excludeTiers, f.targetTiers)
 }
 
 func openStoreReadOptional(dbPath string) (*store.Store, error) {

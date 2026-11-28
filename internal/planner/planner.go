@@ -73,24 +73,247 @@ type TierSnapshot struct {
 	FileCount        int               `json:"file_count"`
 	Missing          bool              `json:"missing"`
 	DegradedReadOnly bool              `json:"degraded_read_only"`
+	FilteredOut      bool              `json:"filtered_out,omitempty"`
+	TargetExcluded   bool              `json:"target_excluded,omitempty"`
 }
 
 type Plan struct {
 	GeneratedAt   time.Time         `json:"generated_at"`
+	Filter        *TargetFilter     `json:"filter,omitempty"`
 	Tiers         []TierSnapshot    `json:"tiers"`
 	DegradedTiers []string          `json:"degraded_tiers,omitempty"`
+	SkippedTiers  []string          `json:"skipped_tiers,omitempty"`
 	Moves         []MoveOp          `json:"moves"`
 	Shadows       []ShadowDuplicate `json:"shadow_duplicates"`
 	TotalBytes    uint64            `json:"total_bytes"`
 }
 
+// TargetFilter restricts which tiers participate in a planner/mover pass and which tiers may receive moves.
+//
+//   - MaxTierRank, IncludeTiers, and ExcludeTiers control active tier participation: excluded tiers are completely
+//     bypassed (never inspected, scanned, swept for temp files, read from, or written to).
+//   - TargetTiers further restricts which active writable tiers may be chosen as move destinations (`dst_tier`),
+//     while keeping other active tiers eligible as move sources.
+type TargetFilter struct {
+	MaxTierRank  *int     `json:"max_tier_rank,omitempty"`
+	IncludeTiers []string `json:"include_tiers,omitempty"`
+	ExcludeTiers []string `json:"exclude_tiers,omitempty"`
+	TargetTiers  []string `json:"target_tiers,omitempty"`
+}
+
+func (f TargetFilter) IsZero() bool {
+	return f.MaxTierRank == nil && len(f.IncludeTiers) == 0 && len(f.ExcludeTiers) == 0 && len(f.TargetTiers) == 0
+}
+
+func (f TargetFilter) AllowsActiveTier(t config.TierConfig) bool {
+	if f.MaxTierRank != nil && t.Rank > *f.MaxTierRank {
+		return false
+	}
+	if len(f.IncludeTiers) > 0 && !containsStr(f.IncludeTiers, t.ID) {
+		return false
+	}
+	if containsStr(f.ExcludeTiers, t.ID) {
+		return false
+	}
+	return true
+}
+
+func (f TargetFilter) AllowsTargetTier(t config.TierConfig) bool {
+	if !f.AllowsActiveTier(t) {
+		return false
+	}
+	if len(f.TargetTiers) > 0 && !containsStr(f.TargetTiers, t.ID) {
+		return false
+	}
+	return true
+}
+
+func (f TargetFilter) ActiveTierIDs(cfg *config.Config) []string {
+	var out []string
+	for _, t := range cfg.Tiers {
+		if f.AllowsActiveTier(t) {
+			out = append(out, t.ID)
+		}
+	}
+	return out
+}
+
+func (f TargetFilter) AllowedTargetTierIDs(cfg *config.Config) []string {
+	var out []string
+	for _, t := range cfg.Tiers {
+		if !t.ReadOnly && f.AllowsTargetTier(t) {
+			out = append(out, t.ID)
+		}
+	}
+	return out
+}
+
+func (f TargetFilter) String() string {
+	var parts []string
+	if f.MaxTierRank != nil {
+		parts = append(parts, fmt.Sprintf("max_tier_rank=%d", *f.MaxTierRank))
+	}
+	if len(f.IncludeTiers) > 0 {
+		parts = append(parts, fmt.Sprintf("include=[%s]", strings.Join(f.IncludeTiers, ",")))
+	}
+	if len(f.ExcludeTiers) > 0 {
+		parts = append(parts, fmt.Sprintf("exclude=[%s]", strings.Join(f.ExcludeTiers, ",")))
+	}
+	if len(f.TargetTiers) > 0 {
+		parts = append(parts, fmt.Sprintf("targets=[%s]", strings.Join(f.TargetTiers, ",")))
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, " ")
+}
+
+// ParseTargetFilter resolves and validates CLI tier filter specifications (tier IDs or numeric ranks) against cfg.
+func ParseTargetFilter(
+	cfg *config.Config,
+	maxTierSpec string,
+	includeSpecs, excludeSpecs, targetSpecs []string,
+) (TargetFilter, error) {
+	var f TargetFilter
+
+	maxTierSpec = strings.TrimSpace(maxTierSpec)
+	if maxTierSpec != "" {
+		matchedID := false
+		for _, t := range cfg.Tiers {
+			if t.ID == maxTierSpec {
+				r := t.Rank
+				f.MaxTierRank = &r
+				matchedID = true
+				break
+			}
+		}
+		if !matchedID {
+			r, err := strconv.Atoi(maxTierSpec)
+			if err != nil {
+				return TargetFilter{}, fmt.Errorf("unknown tier %q for --max-tier (configured tiers: %s)", maxTierSpec, formatConfiguredTiers(cfg))
+			}
+			if r < 0 {
+				return TargetFilter{}, fmt.Errorf("invalid --max-tier %d: rank must be >= 0", r)
+			}
+			f.MaxTierRank = &r
+		}
+	}
+
+	var err error
+	if f.IncludeTiers, err = resolveTierSpecs(cfg, "--include-tiers", includeSpecs); err != nil {
+		return TargetFilter{}, err
+	}
+	if f.ExcludeTiers, err = resolveTierSpecs(cfg, "--exclude-tiers", excludeSpecs); err != nil {
+		return TargetFilter{}, err
+	}
+	if f.TargetTiers, err = resolveTierSpecs(cfg, "--target-tiers", targetSpecs); err != nil {
+		return TargetFilter{}, err
+	}
+
+	if !f.IsZero() {
+		if len(f.ActiveTierIDs(cfg)) == 0 {
+			return TargetFilter{}, fmt.Errorf("target filter (%s) excludes all configured tiers", f.String())
+		}
+		if len(f.TargetTiers) > 0 && len(f.AllowedTargetTierIDs(cfg)) == 0 {
+			return TargetFilter{}, fmt.Errorf("target filter (%s) leaves no writable destination tiers", f.String())
+		}
+	}
+	return f, nil
+}
+
+func resolveTierSpecs(cfg *config.Config, flagName string, specs []string) ([]string, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	add := func(id string) {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+
+	tokens := 0
+	for _, raw := range specs {
+		for _, part := range strings.Split(raw, ",") {
+			tok := strings.TrimSpace(part)
+			if tok == "" {
+				continue
+			}
+			tokens++
+			matchedID := false
+			for _, t := range cfg.Tiers {
+				if t.ID == tok {
+					add(t.ID)
+					matchedID = true
+					break
+				}
+			}
+			if matchedID {
+				continue
+			}
+			if r, err := strconv.Atoi(tok); err == nil {
+				matchedRank := false
+				for _, t := range cfg.Tiers {
+					if t.Rank == r {
+						add(t.ID)
+						matchedRank = true
+					}
+				}
+				if !matchedRank {
+					return nil, fmt.Errorf("no tier with rank %d for %s (configured tiers: %s)", r, flagName, formatConfiguredTiers(cfg))
+				}
+				continue
+			}
+			return nil, fmt.Errorf("unknown tier %q for %s (configured tiers: %s)", tok, flagName, formatConfiguredTiers(cfg))
+		}
+	}
+	if tokens == 0 {
+		return nil, fmt.Errorf("%s requires at least one tier ID or rank", flagName)
+	}
+	return out, nil
+}
+
+func formatConfiguredTiers(cfg *config.Config) string {
+	parts := make([]string, 0, len(cfg.Tiers))
+	for _, t := range cfg.Tiers {
+		parts = append(parts, fmt.Sprintf("%s[rank=%d]", t.ID, t.Rank))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func containsStr(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
 type InspectMountFunc func(mountPoint string, fsType string) (btrfs.Usage, error)
 
+type Options struct {
+	InspectMount InspectMountFunc
+	Filter       TargetFilter
+}
+
 func BuildPlan(cfg *config.Config, st *store.Store) (*Plan, error) {
-	return BuildPlanWithInspector(cfg, st, btrfs.InspectMount)
+	return BuildPlanWithOptions(cfg, st, Options{})
 }
 
 func BuildPlanWithInspector(cfg *config.Config, st *store.Store, inspect InspectMountFunc) (*Plan, error) {
+	return BuildPlanWithOptions(cfg, st, Options{InspectMount: inspect})
+}
+
+func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*Plan, error) {
+	inspect := opts.InspectMount
+	if inspect == nil {
+		inspect = btrfs.InspectMount
+	}
+	filter := opts.Filter
+
 	now := time.Now()
 	nowUnix := now.Unix()
 
@@ -113,13 +336,26 @@ func BuildPlanWithInspector(cfg *config.Config, st *store.Store, inspect Inspect
 
 	snapshots := make([]TierSnapshot, len(cfg.Tiers))
 	tierGroups := make([][]*InodeGroup, len(cfg.Tiers))
+	var skippedTiers []string
 
 	var wg sync.WaitGroup
 	for idx, tier := range cfg.Tiers {
+		if !filter.AllowsActiveTier(tier) {
+			snapshots[idx] = TierSnapshot{
+				Tier:           tier,
+				FilteredOut:    true,
+				TargetExcluded: true,
+			}
+			skippedTiers = append(skippedTiers, tier.ID)
+			continue
+		}
 		wg.Add(1)
 		go func(i int, t config.TierConfig) {
 			defer wg.Done()
-			snap := TierSnapshot{Tier: t}
+			snap := TierSnapshot{
+				Tier:           t,
+				TargetExcluded: !filter.AllowsTargetTier(t),
+			}
 			if t.RequiresMountPoint() {
 				if err := btrfs.VerifyMountPoint(t.MountPoint); err != nil {
 					snap.Missing = true
@@ -191,7 +427,7 @@ func BuildPlanWithInspector(cfg *config.Config, st *store.Store, inspect Inspect
 
 	canAccept := func(dstIdx int, bytes uint64) bool {
 		ds := &snapshots[dstIdx]
-		if ds.Missing || ds.Tier.ReadOnly || ds.DegradedReadOnly || ds.Usage.TotalBytes == 0 {
+		if ds.Missing || ds.FilteredOut || ds.TargetExcluded || ds.Tier.ReadOnly || ds.DegradedReadOnly || ds.Usage.TotalBytes == 0 {
 			return false
 		}
 		newUsed := ds.ProjectedUsed + bytes
@@ -259,7 +495,7 @@ func BuildPlanWithInspector(cfg *config.Config, st *store.Store, inspect Inspect
 	// Pass 1: Policy Alignment (skip degraded/RO source tiers since source unlink would fail with EROFS)
 	for srcIdx, groups := range tierGroups {
 		srcTier := cfg.Tiers[srcIdx]
-		if srcTier.ReadOnly || snapshots[srcIdx].DegradedReadOnly {
+		if snapshots[srcIdx].FilteredOut || srcTier.ReadOnly || snapshots[srcIdx].DegradedReadOnly {
 			continue
 		}
 		for _, g := range groups {
@@ -295,7 +531,7 @@ func BuildPlanWithInspector(cfg *config.Config, st *store.Store, inspect Inspect
 
 	for _, srcIdx := range tierOrder {
 		snap := &snapshots[srcIdx]
-		if snap.Missing || snap.Tier.ReadOnly || snap.DegradedReadOnly || snap.Usage.TotalBytes == 0 {
+		if snap.Missing || snap.FilteredOut || snap.Tier.ReadOnly || snap.DegradedReadOnly || snap.Usage.TotalBytes == 0 {
 			continue
 		}
 		belowMinFree := func() bool {
@@ -459,10 +695,17 @@ func BuildPlanWithInspector(cfg *config.Config, st *store.Store, inspect Inspect
 	}
 
 	_ = tierIdxByID
+	var planFilter *TargetFilter
+	if !filter.IsZero() {
+		fCopy := filter
+		planFilter = &fCopy
+	}
 	return &Plan{
 		GeneratedAt:   now,
+		Filter:        planFilter,
 		Tiers:         snapshots,
 		DegradedTiers: degradedTiers,
+		SkippedTiers:  skippedTiers,
 		Moves:         moves,
 		Shadows:       shadows,
 		TotalBytes:    totalPlanned,

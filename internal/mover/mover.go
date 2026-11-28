@@ -62,15 +62,26 @@ func Execute(ctx context.Context, cfg *config.Config, st *store.Store, plan *pla
 		tiersByID[t.ID] = t
 	}
 
+	filteredOutTier := make(map[string]bool, len(plan.Tiers))
+	targetExcludedTier := make(map[string]bool, len(plan.Tiers))
+	for _, s := range plan.Tiers {
+		if s.FilteredOut {
+			filteredOutTier[s.Tier.ID] = true
+			targetExcludedTier[s.Tier.ID] = true
+		} else if s.TargetExcluded {
+			targetExcludedTier[s.Tier.ID] = true
+		}
+	}
+
 	if !dryRun {
-		sweepStaleTempFiles(cfg)
+		sweepStaleTempFiles(cfg, targetExcludedTier)
 	}
 
 	openSet := scanOpenInodes()
 
 	var pausedBees []string
 	if !dryRun && cfg.Mover.PauseBeesDuringMove {
-		pausedBees = pauseActiveBees(cfg)
+		pausedBees = pauseActiveBees(cfg, filteredOutTier)
 		defer resumeBees(pausedBees)
 	}
 
@@ -85,7 +96,7 @@ func Execute(ctx context.Context, cfg *config.Config, st *store.Store, plan *pla
 		sum.Attempted++
 		srcTier, okSrc := tiersByID[op.SrcTierID]
 		dstTier, okDst := tiersByID[op.DstTierID]
-		if !okSrc || !okDst || dstTier.ReadOnly {
+		if !okSrc || !okDst || dstTier.ReadOnly || filteredOutTier[op.SrcTierID] || targetExcludedTier[op.DstTierID] {
 			sum.SkippedOther++
 			continue
 		}
@@ -429,10 +440,10 @@ func acquireLock(lockPath string) (*os.File, error) {
 	return f, nil
 }
 
-func sweepStaleTempFiles(cfg *config.Config) {
+func sweepStaleTempFiles(cfg *config.Config, skipTiers map[string]bool) {
 	cutoff := time.Now().Add(-30 * time.Minute)
 	for _, t := range cfg.Tiers {
-		if t.ReadOnly {
+		if t.ReadOnly || skipTiers[t.ID] {
 			continue
 		}
 		if t.RequiresMountPoint() {
@@ -488,10 +499,10 @@ func scanOpenInodes() map[devIno]bool {
 	return open
 }
 
-func pauseActiveBees(cfg *config.Config) []string {
+func pauseActiveBees(cfg *config.Config, skipTiers map[string]bool) []string {
 	var paused []string
 	for _, t := range cfg.Tiers {
-		if t.BeesUnit == "" {
+		if t.BeesUnit == "" || skipTiers[t.ID] {
 			continue
 		}
 		if exec.Command("systemctl", "is-active", "--quiet", t.BeesUnit).Run() == nil {

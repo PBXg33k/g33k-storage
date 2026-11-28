@@ -68,10 +68,15 @@ sudo g33k-storage audit-collisions --config /etc/g33k-storage/config.yaml --hash
 
 # 4. Preview promotions, policy alignments, and waterfall demotions (moves nothing)
 sudo g33k-storage plan --config /etc/g33k-storage/config.yaml
+sudo g33k-storage plan --config /etc/g33k-storage/config.yaml --max-tier 3
 
-# 5. Execute tiering pass (with optional dry-run or per-run byte cap)
+# 5. Execute tiering pass (with optional dry-run, byte cap, or tier filters)
 sudo g33k-storage run --config /etc/g33k-storage/config.yaml --dry-run
 sudo g33k-storage run --config /etc/g33k-storage/config.yaml --max-bytes 250GiB
+sudo g33k-storage run --config /etc/g33k-storage/config.yaml --max-tier 3
+sudo g33k-storage run --config /etc/g33k-storage/config.yaml --exclude-tiers s3-archive,s3-legacy-ro
+sudo g33k-storage run --config /etc/g33k-storage/config.yaml --include-tiers nvme-hot,sata-ssd,usb-ssd,nas-iscsi
+sudo g33k-storage run --config /etc/g33k-storage/config.yaml --target-tiers sata-ssd,nas-iscsi
 
 # 6. Generate boot-safe MergerFS fstab entry or live-sync mounted optional tiers
 g33k-storage mergerfs fstab --config /etc/g33k-storage/config.yaml
