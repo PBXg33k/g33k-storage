@@ -549,3 +549,52 @@ func TestRealEmitter(t *testing.T) {
 		t.Fatalf("%+v %+v", rs, ms)
 	}
 }
+
+func TestBackup(t *testing.T) {
+	d, f := newDB(t), newFeed(t)
+	f.add("A", "move", 0, move(0, 1, 100, "a"))
+	scan(t, d, f)
+	dir := t.TempDir()
+	for _, n := range []string{"stats-2026-10-01.db", "stats-2026-10-02.db", "stats-2026-11-28.db", "notes.txt"} {
+		_ = os.WriteFile(filepath.Join(dir, n), nil, 0o600)
+	}
+	for range 2 { // the second replaces the first
+		p, err := d.Backup(dir, 2, base)
+		if err != nil || filepath.Base(p) != "stats-2026-11-30.db" {
+			t.Fatal(p, err)
+		}
+	}
+	var got []string
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		got = append(got, e.Name())
+	}
+	if strings.Join(got, " ") != "notes.txt stats-2026-10-01.db stats-2026-11-28.db stats-2026-11-30.db" {
+		t.Fatal(got)
+	}
+	p := filepath.Join(dir, "stats-2026-11-30.db")
+	if st, _ := os.Stat(p); st.Mode().Perm() != 0o600 {
+		t.Fatal(st.Mode())
+	}
+	if got := totals(t, open(t, p))["moved down"]; got != "1/1/100" {
+		t.Fatal(got)
+	}
+	if _, err := d.Backup(filepath.Join(dir, "missing"), 2, base); err == nil {
+		t.Fatal("missing directory accepted")
+	}
+}
+
+func TestHostCheck(t *testing.T) {
+	s := &Server{DB: newDB(t), Dir: t.TempDir(), Hosts: []string{"stats.example.org", "192.0.2.1"}}
+	for host, want := range map[string]int{
+		"stats.example.org": 200, "STATS.example.org:8099": 200, "192.0.2.1:8099": 200, "evil.example": 421, "": 421, "xstats.example.org": 421,
+	} {
+		r := httptest.NewRequest("GET", "/api/v1/status", nil)
+		r.Host = host
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatal(host, w.Code)
+		}
+	}
+}

@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -31,6 +34,7 @@ type Server struct {
 	Interval  time.Duration
 	Retention Retention
 	Groups    []Group
+	Hosts     []string // accepted host names; all if empty
 
 	mu       sync.Mutex
 	scanned  time.Time // last successful scan
@@ -138,8 +142,21 @@ func (s *Server) Handler() http.Handler {
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("X-Content-Type-Options", "nosniff")
+		if r.URL.Path != "/healthz" && !s.hostAllowed(r.Host) {
+			http.Error(w, "unknown host", http.StatusMisdirectedRequest)
+			return
+		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// hostAllowed stops a website from reading the page through a visitor's browser, by pointing a name of its
+// own at this address (DNS rebinding).
+func (s *Server) hostAllowed(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return len(s.Hosts) == 0 || slices.ContainsFunc(s.Hosts, func(h string) bool { return strings.EqualFold(h, host) })
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

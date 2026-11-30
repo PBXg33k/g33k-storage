@@ -139,11 +139,11 @@ g33k-statsd serve --events <dir> --db <dir>/stats.db --timezone Europe/London
 | `/api/v1/usage`, `/api/v1/usage/daily` | Tiers now, and at the end of each day | `from`, `to` (daily only) |
 | `/api/v1/status`, `/healthz` | State of the daemon itself | |
 
-- **It has no access control and shows file names.** It listens on loopback by default; put it behind an authenticating proxy.
+- **It has no access control and shows file names.** It listens on loopback by default; put it behind an authenticating proxy. If it can also be reached directly, pass `--hosts`, so that no website can read it through a visitor's browser.
 - `--shared Name=tier,tier` shows tiers on one shared capacity together, without percentages of their own.
 - The page loads nothing from elsewhere and has no controls that change anything.
 - Direction compares tier ranks: `up` is to a faster tier. Moves within a rank are `lateral`.
-- Moves and runs are kept for a year, usage samples for 90 days, and daily totals forever. Back up `stats.db`: totals older than the event files cannot be rebuilt.
+- Moves and runs are kept for a year, usage samples for 90 days, and daily totals forever. Totals older than the event files cannot be rebuilt: run `g33k-statsd backup --db <db> --to <dir>` daily.
 - `g33k-statsd backfill --snapshot <state DB snapshot>` adds the moves made before events were recorded, as approximate. Run it once the first run was recorded; try `--dry-run` first.
 
 ---

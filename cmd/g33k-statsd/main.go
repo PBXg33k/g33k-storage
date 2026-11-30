@@ -25,7 +25,9 @@ import (
 const usage = `usage: g33k-statsd <command> [flags]
 
   serve     ingest events and serve the API
-  backfill  add moves made before events were recorded, from a state DB snapshot`
+  backfill  add moves made before events were recorded, from a state DB snapshot
+  backup    write a checked copy of the database
+  health    check a running daemon`
 
 func main() {
 	if len(os.Args) < 2 {
@@ -38,6 +40,10 @@ func main() {
 		err = serve(os.Args[2:])
 	case "backfill":
 		err = backfill(os.Args[2:])
+	case "backup":
+		err = backup(os.Args[2:])
+	case "health":
+		err = health(os.Args[2:])
 	default:
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
@@ -85,6 +91,7 @@ func serve(args []string) error {
 	usageDays := fs.Int("keep-usage-days", 90, "Days to keep each usage sample (the last of each day is kept forever)")
 	var groups groupFlag
 	fs.Var(&groups, "shared", "Tiers that share one capacity, as name=tier,tier: the page shows them together, without percentages (repeatable)")
+	hosts := fs.String("hosts", "", "Comma-separated host names to answer to (default: any). Set this if it can be reached without signing in")
 	_ = fs.Parse(args)
 	if *dir == "" {
 		return errors.New("--events is required")
@@ -101,6 +108,9 @@ func serve(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	s := &stats.Server{DB: db, Dir: *dir, Interval: *interval, Groups: groups, Retention: stats.Retention{Moves: days(*c.keepDays), Usage: days(*usageDays)}}
+	if *hosts != "" {
+		s.Hosts = strings.Split(*hosts, ",")
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
@@ -182,6 +192,47 @@ func backfill(args []string) error {
 	}
 	if *dryRun {
 		log.Print("dry run: nothing was changed")
+	}
+	return nil
+}
+
+func backup(args []string) error {
+	fs := flag.NewFlagSet("backup", flag.ExitOnError)
+	c := commonFlags(fs)
+	to := fs.String("to", "", "Directory for the copies; must exist")
+	keep := fs.Int("keep", 14, "Copies to keep, besides those of the first of each month")
+	_ = fs.Parse(args)
+	if *to == "" {
+		return errors.New("--to is required")
+	}
+	if _, err := os.Stat(*c.db); err != nil { // never back up a new, empty database
+		return err
+	}
+	db, err := c.open()
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	path, err := db.Backup(*to, *keep, time.Now())
+	if err != nil {
+		return err
+	}
+	log.Printf("wrote %s", path)
+	return nil
+}
+
+func health(args []string) error {
+	fs := flag.NewFlagSet("health", flag.ExitOnError)
+	addr := fs.String("addr", "127.0.0.1:8099", "Address of the daemon")
+	_ = fs.Parse(args)
+	c := &http.Client{Timeout: 5 * time.Second}
+	res, err := c.Get("http://" + *addr + "/healthz")
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return errors.New(res.Status)
 	}
 	return nil
 }
