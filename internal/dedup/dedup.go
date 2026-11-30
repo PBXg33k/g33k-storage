@@ -276,6 +276,15 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, st *store.Store, op
 					rep.ShadowRemovedBytes += uint64(redundant.Size)
 					continue
 				}
+				// Cached digests may be stale or corrupt: never delete without rereading both copies.
+				if err := verifyIdentical(keeper, redundant, buf); err != nil {
+					log.Printf("[dedup] KEEPING %s on %s: %v", relPath, redundant.TierID, err)
+					if st != nil {
+						_ = st.DeleteHash(keeper.TierID, keeper.RelPath)
+						_ = st.DeleteHash(redundant.TierID, redundant.RelPath)
+					}
+					continue
+				}
 				if err := os.Remove(redundant.AbsPath); err == nil {
 					rep.ShadowRemovedCount++
 					rep.ShadowRemovedBytes += uint64(redundant.Size)
@@ -290,6 +299,24 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, st *store.Store, op
 	}
 
 	return rep, nil
+}
+
+func verifyIdentical(a, b fileEntry, buf []byte) error {
+	if a.AbsPath == b.AbsPath {
+		return fmt.Errorf("keeper and duplicate are the same path")
+	}
+	ha, err := hashFileDontNeed(a.AbsPath, buf)
+	if err != nil {
+		return fmt.Errorf("rehash keeper: %w", err)
+	}
+	hb, err := hashFileDontNeed(b.AbsPath, buf)
+	if err != nil {
+		return fmt.Errorf("rehash duplicate: %w", err)
+	}
+	if ha != hb {
+		return fmt.Errorf("content differs (cached digest was wrong)")
+	}
+	return nil
 }
 
 func hashFileDontNeed(path string, buf []byte) (string, error) {

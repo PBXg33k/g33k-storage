@@ -62,3 +62,51 @@ func TestCrossTierShadowClean(t *testing.T) {
 		t.Fatalf("expected slower shadowed copy on Tier-2 removed")
 	}
 }
+
+// A wrong cached digest (stale or corrupted state DB) must never cause a deletion.
+func TestCleanShadowsIgnoresWrongCachedDigest(t *testing.T) {
+	root := t.TempDir()
+	cfg := &config.Config{DatabasePath: filepath.Join(root, "state.db")}
+	st, err := store.Open(cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var paths []string
+	for i, id := range []string{"fast", "slow"} {
+		mnt := filepath.Join(root, id)
+		p := filepath.Join(mnt, "storage", "a", "f.bin")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		data := make([]byte, 64*1024)
+		data[100] = byte(i + 1) // same size, different content
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fi, _ := os.Stat(p)
+		if err := st.UpsertHash(store.HashRecord{TierID: id, RelPath: "a/f.bin", Size: fi.Size(), MtimeNs: fi.ModTime().UnixNano(), Blake3: "bogus-identical"}); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Tiers = append(cfg.Tiers, config.TierConfig{ID: id, Rank: i, MountPoint: mnt, StorageRoot: filepath.Join(mnt, "storage"), FSType: "ext4"})
+		paths = append(paths, p)
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := dedup.Run(context.Background(), cfg, st, 1024, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.ShadowRemovedCount != 0 {
+		t.Fatalf("deleted on a wrong cached digest: %+v", rep)
+	}
+	for _, p := range paths {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("file lost: %v", err)
+		}
+	}
+	if _, ok, _ := st.LookupCachedHash("slow", "a/f.bin", 64*1024, 0); ok {
+		t.Fatal("bad cached digest kept")
+	}
+}
