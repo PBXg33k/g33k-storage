@@ -136,7 +136,9 @@ function progress(r) {
   if (r.bytes_moved > 0 && moving > 60000) {
     const rate = r.bytes_moved / moving;
     bits.push(`${bytes(rate * 3600000)}/hour`);
-    if (total > r.bytes_moved) bits.push(`about ${dur((total - r.bytes_moved) / rate)} left at this rate`);
+    // Time depends on both size and number of files, and the rest can differ from what was moved so far.
+    const left = [(total - r.bytes_moved) / rate, ((r.planned_moves - r.attempted) * moving) / Math.max(1, r.attempted)].map((t) => Math.max(0, t)).sort((a, b) => a - b);
+    if (left[1] > 0) bits.push(left[1] < left[0] * 1.25 ? `about ${dur(left[1])} left` : `${dur(left[0])} to ${dur(left[1])} left (by size and by number of files)`);
   }
   if (r.failed) bits.push(count(r.failed, 'failure'));
   if (r.skipped_open + r.skipped_other) bits.push(`${num(r.skipped_open + r.skipped_other)} skipped`);
