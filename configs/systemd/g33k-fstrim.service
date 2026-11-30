@@ -1,0 +1,12 @@
+[Unit]
+Description=Trim /mnt/usb-ssd after a g33k-mover run
+Documentation=https://github.com/PBXg33k/g33k-storage
+RequiresMountsFor=/mnt/usb-ssd
+
+[Service]
+Type=oneshot
+# Stopped by the next mover run: not a failure.
+SuccessExitStatus=SIGTERM
+ExecStart=/sbin/fstrim -v /mnt/usb-ssd
+Nice=15
+IOSchedulingClass=idle
