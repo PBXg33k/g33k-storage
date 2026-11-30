@@ -123,7 +123,7 @@ With `events.dir` set, g33k-storage appends one JSON object per line to `YYYY-MM
 
 ### Statistics daemon
 
-`g33k-statsd` reads the events and serves totals and history as JSON. It needs read access to the events, write access to its database directory, and no privileges.
+`g33k-statsd` reads the events and serves totals and history as a web page at `/` and as JSON. It needs read access to the events, write access to its database directory, and no privileges.
 
 ```bash
 g33k-statsd serve --events <dir> --db <dir>/stats.db --timezone Europe/London
@@ -140,6 +140,8 @@ g33k-statsd serve --events <dir> --db <dir>/stats.db --timezone Europe/London
 | `/api/v1/status`, `/healthz` | State of the daemon itself | |
 
 - **It has no access control and shows file names.** It listens on loopback by default; put it behind an authenticating proxy.
+- `--shared Name=tier,tier` shows tiers on one shared capacity together, without percentages of their own.
+- The page loads nothing from elsewhere and has no controls that change anything.
 - Direction compares tier ranks: `up` is to a faster tier. Moves within a rank are `lateral`.
 - Moves and runs are kept for a year, usage samples for 90 days, and daily totals forever. Back up `stats.db`: totals older than the event files cannot be rebuilt.
 - `g33k-statsd backfill --snapshot <state DB snapshot>` adds the moves made before events were recorded, as approximate. Run it once the first run was recorded; try `--dry-run` first.

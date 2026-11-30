@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Storage statistics</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <h1>Storage statistics</h1>
+  <p id="health" role="status"></p>
+</header>
+<div id="banner" role="alert" hidden><span></span> <button type="button">Reload</button></div>
+<noscript>This page needs JavaScript.</noscript>
+<main>
+  <section id="run" aria-labelledby="run-h" hidden><h2 id="run-h">Mover</h2><div class="card"></div></section>
+  <section aria-labelledby="tiers-h"><h2 id="tiers-h">Tiers</h2><p id="tiers-note" class="note"></p><div id="tiers"></div></section>
+
+  <div>
+  <form id="filters" aria-label="Filters">
+    <label>Period
+      <select name="period">
+        <option value="1">Today</option>
+        <option value="7">Last 7 days</option>
+        <option value="30" selected>Last 30 days</option>
+        <option value="90">Last 90 days</option>
+        <option value="365">Last 365 days</option>
+        <option value="all">All time</option>
+      </select>
+    </label>
+    <label>Cause <select name="kind"><option value="">All</option></select></label>
+  </form>
+
+  <div id="scoped">
+    <section aria-labelledby="totals-h"><h2 id="totals-h">Moved</h2><div id="totals"></div><p id="approx" class="note" hidden></p></section>
+    <section aria-labelledby="daily-h"><h2 id="daily-h">Moved over time</h2>
+      <div class="card"><ul id="legend"></ul><div id="daily"></div>
+        <details><summary>Show as table</summary><div id="daily-table" class="scroll"></div></details></div></section>
+    <section aria-labelledby="matrix-h"><h2 id="matrix-h">From tier to tier</h2>
+      <p class="note">Select an amount to see its moves.</p><div class="card scroll" id="matrix"></div></section>
+    <section aria-labelledby="moves-h"><h2 id="moves-h">Events</h2>
+      <form id="feed-filters" aria-label="Event filters">
+        <label>Result <select name="outcome">
+          <option value="">All</option><option value="moved">Moved</option><option value="failed">Failed</option><option value="skipped">Skipped</option>
+        </select></label>
+        <label>Direction <select name="direction">
+          <option value="">All</option><option value="up">Up</option><option value="down">Down</option><option value="lateral">Same rank</option><option value="unknown">Unknown</option>
+        </select></label>
+        <label>From <select name="src"><option value="">Any tier</option></select></label>
+        <label>To <select name="dst"><option value="">Any tier</option></select></label>
+      </form>
+      <ul id="moves" class="card list"></ul><button type="button" id="more" hidden>Load more</button></section>
+  </div>
+  </div>
+  <section aria-labelledby="runs-h"><h2 id="runs-h">Recent runs</h2><ul id="runs" class="card list"></ul></section>
+</main>
+<footer id="foot"></footer>
+<div id="tip" role="tooltip" hidden></div>
+</body>
+</html>

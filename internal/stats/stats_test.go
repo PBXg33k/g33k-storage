@@ -513,6 +513,12 @@ func TestAPI(t *testing.T) {
 	for _, p := range []string{"moves?limit=0", "moves?limit=501", "moves?before=x", "moves?bogus=1", "summary?from=yesterday", "runs?before=x"} {
 		get("/api/v1/"+p, 400)
 	}
+	for _, p := range []string{"/", "/app.js", "/app.css", "/icon.svg"} {
+		get(p, 200)
+	}
+	for _, p := range []string{"/web/", "/index.htm", "/api/v1/", "/stats.go"} {
+		get(p, 404)
+	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/moves", nil))
 	if w.Code != 405 {

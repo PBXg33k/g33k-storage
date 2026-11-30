@@ -83,6 +83,8 @@ func serve(args []string) error {
 	listen := fs.String("listen", "127.0.0.1:8099", "Address to listen on. There is no access control: use an authenticating proxy")
 	interval := fs.Duration("interval", 2*time.Second, "Time between reads of the event files")
 	usageDays := fs.Int("keep-usage-days", 90, "Days to keep each usage sample (the last of each day is kept forever)")
+	var groups groupFlag
+	fs.Var(&groups, "shared", "Tiers that share one capacity, as name=tier,tier: the page shows them together, without percentages (repeatable)")
 	_ = fs.Parse(args)
 	if *dir == "" {
 		return errors.New("--events is required")
@@ -98,7 +100,7 @@ func serve(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	s := &stats.Server{DB: db, Dir: *dir, Interval: *interval, Retention: stats.Retention{Moves: days(*c.keepDays), Usage: days(*usageDays)}}
+	s := &stats.Server{DB: db, Dir: *dir, Interval: *interval, Groups: groups, Retention: stats.Retention{Moves: days(*c.keepDays), Usage: days(*usageDays)}}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
@@ -122,6 +124,19 @@ func serve(args []string) error {
 	}
 	<-ingested // before the database is closed
 	return err
+}
+
+type groupFlag []stats.Group
+
+func (g *groupFlag) String() string { return "" }
+
+func (g *groupFlag) Set(s string) error {
+	name, tiers, ok := strings.Cut(s, "=")
+	if !ok || name == "" || tiers == "" {
+		return errors.New("want name=tier,tier")
+	}
+	*g = append(*g, stats.Group{Name: name, Tiers: strings.Split(tiers, ",")})
+	return nil
 }
 
 type rankFlag map[string]int

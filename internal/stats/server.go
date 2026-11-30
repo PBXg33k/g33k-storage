@@ -2,6 +2,7 @@ package stats
 
 import (
 	"context"
+	"embed"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -13,6 +14,15 @@ import (
 	"time"
 )
 
+//go:embed web
+var web embed.FS
+
+// Group is a set of tiers on one shared capacity, whose own totals mean nothing.
+type Group struct {
+	Name  string   `json:"name"`
+	Tiers []string `json:"tiers"`
+}
+
 // Server ingests events and serves the API. It has no access control of its own and shows file names:
 // put it behind an authenticating proxy.
 type Server struct {
@@ -20,6 +30,7 @@ type Server struct {
 	Dir       string // events directory
 	Interval  time.Duration
 	Retention Retention
+	Groups    []Group
 
 	mu       sync.Mutex
 	scanned  time.Time // last successful scan
@@ -109,6 +120,9 @@ func (s *Server) Handler() http.Handler {
 	get("/api/v1/moves", s.moves, "outcome", "kind", "direction", "src", "dst", "tier", "run", "from", "to", "before", "limit")
 	get("/api/v1/runs", s.runs, "before", "limit")
 	get("/api/v1/status", func(params) (any, error) { return s.status() })
+	for path, name := range map[string]string{"/{$}": "index.html", "/app.css": "app.css", "/app.js": "app.js", "/icon.svg": "icon.svg"} {
+		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) { http.ServeFileFS(w, r, web, "web/"+name) })
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		st, err := s.status()
 		if err != nil || !st.OK {
@@ -244,6 +258,7 @@ type Status struct {
 	BadLines      int64      `json:"bad_lines"`
 	RecordedSince *time.Time `json:"recorded_since"` // earlier moves are approximate
 	Timezone      string     `json:"timezone"`
+	Groups        []Group    `json:"groups"`
 }
 
 func (s *Server) status() (*Status, error) {
@@ -259,7 +274,7 @@ func (s *Server) status() (*Status, error) {
 	defer s.mu.Unlock()
 	st := &Status{
 		OK: s.scanErr == "" && !s.scanned.IsZero(), IngestError: s.scanErr, PruneError: s.pruneErr, BadLines: bad,
-		Timezone: s.DB.loc.String(),
+		Timezone: s.DB.loc.String(), Groups: s.Groups,
 	}
 	if !s.scanned.IsZero() {
 		t := s.scanned.UTC()

@@ -3,6 +3,7 @@ package stats
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -138,6 +139,9 @@ type DB struct {
 // Open opens or creates the database. Its directory must exist, so an unmounted filesystem cannot
 // redirect it elsewhere.
 func Open(path string, loc *time.Location) (*DB, error) {
+	if loc == time.Local {
+		return nil, errors.New("a named time zone is needed") // "Local" can change
+	}
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
