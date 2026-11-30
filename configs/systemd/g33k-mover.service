@@ -12,6 +12,7 @@ ExecStartPre=/bin/rm -f /run/g33k-storage/mover.drained
 ExecStartPre=/usr/local/bin/g33k-storage bees-guard --config /etc/g33k-storage/config.yaml --enforce
 ExecStart=/usr/local/bin/g33k-storage run --config /etc/g33k-storage/config.yaml --drain-marker /run/g33k-storage/mover.drained
 ExecStartPost=-/bin/sh -c 'test -e /run/g33k-storage/mover.drained || exec /usr/local/bin/g33k-storage sync-critical --config /etc/g33k-storage/config.yaml'
+# With events enabled, also: ExecStopPost=-/usr/local/bin/g33k-storage events unit-result --dir /mnt/nvme-hot/.g33k-storage/events
 ExecStopPost=-/usr/local/bin/g33k-storage db snapshot --config /etc/g33k-storage/config.yaml
 ExecStopPost=-/bin/sh -c 'test -e /run/g33k-storage/mover.drained || exec /sbin/fstrim /mnt/usb-ssd'
 Nice=15

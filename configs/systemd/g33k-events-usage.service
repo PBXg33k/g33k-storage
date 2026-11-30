@@ -1,0 +1,10 @@
+[Unit]
+Description=g33k-storage tier usage event
+Documentation=https://github.com/PBXg33k/g33k-storage
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/g33k-storage events usage --config /etc/g33k-storage/config.yaml
+TimeoutStartSec=60
+Nice=10
+IOSchedulingClass=idle

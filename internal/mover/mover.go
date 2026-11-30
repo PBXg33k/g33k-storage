@@ -19,6 +19,7 @@ import (
 	"github.com/dustin/go-humanize"
 	"github.com/PBXg33k/g33k-storage/internal/btrfs"
 	"github.com/PBXg33k/g33k-storage/internal/config"
+	"github.com/PBXg33k/g33k-storage/internal/events"
 	"github.com/PBXg33k/g33k-storage/internal/planner"
 	"github.com/PBXg33k/g33k-storage/internal/store"
 	"golang.org/x/sys/unix"
@@ -45,6 +46,8 @@ type Options struct {
 	// Drain, once closed, finishes the move in progress and starts no more. Unlike cancelling ctx it
 	// is not an error.
 	Drain <-chan struct{}
+	// Events records every move. May be nil; dry runs record nothing.
+	Events *events.Emitter
 }
 
 var tmpSeq uint64
@@ -55,6 +58,10 @@ func Execute(ctx context.Context, cfg *config.Config, st *store.Store, plan *pla
 
 func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store, plan *planner.Plan, opts Options) (*Summary, error) {
 	dryRun := opts.DryRun
+	ev := opts.Events
+	if dryRun {
+		ev = nil
+	}
 	sum := &Summary{}
 	if len(plan.Moves) == 0 {
 		return sum, nil
@@ -126,14 +133,17 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 		sum.Attempted++
 		srcTier, okSrc := tiersByID[op.SrcTierID]
 		dstTier, okDst := tiersByID[op.DstTierID]
+		info := moveInfo(op, tiersByID)
 		if !okSrc || !okDst || dstTier.ReadOnly || filteredOutTier[op.SrcTierID] || targetExcludedTier[op.DstTierID] {
 			sum.SkippedOther++
+			ev.Emit(&events.MoveSkipped{MoveInfo: info, Skip: events.SkipTierUnavailable})
 			continue
 		}
 
 		if openSet[devIno{dev: op.Group.Dev, ino: op.Group.Ino}] {
 			log.Printf("[mover] SKIP open file (%s -> %s): %s", op.SrcTierID, op.DstTierID, op.Group.RelPaths[0])
 			sum.SkippedOpen++
+			ev.Emit(&events.MoveSkipped{MoveInfo: info, Skip: events.SkipOpen})
 			continue
 		}
 
@@ -147,20 +157,24 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 			continue
 		}
 
+		started := time.Now()
 		digestHex, err := moveInodeGroup(ctx, cfg, srcTier, dstTier, op, buf)
 		if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			log.Printf("[mover] stopped while copying %s (%s -> %s), source left in place", op.Group.RelPaths[0], op.SrcTierID, op.DstTierID)
 			sum.SkippedOther++
+			ev.Emit(&events.MoveSkipped{MoveInfo: info, Skip: events.SkipStopped})
 			return sum, ctx.Err()
 		}
 		if err != nil {
 			log.Printf("[mover] ERROR moving %s (%s -> %s): %v", op.Group.RelPaths[0], op.SrcTierID, op.DstTierID, err)
 			sum.Failed++
+			ev.Emit(&events.MoveFailed{MoveInfo: info, DurationMS: time.Since(started).Milliseconds(), Error: err.Error()})
 			continue
 		}
 
 		sum.Succeeded++
 		sum.BytesMoved += uint64(op.Group.Size)
+		ev.Emit(&events.Move{MoveInfo: info, DurationMS: time.Since(started).Milliseconds()})
 
 		if st != nil {
 			for _, rp := range op.Group.RelPaths {
@@ -194,6 +208,24 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 	}
 
 	return sum, nil
+}
+
+func moveInfo(op planner.MoveOp, tiers map[string]config.TierConfig) events.MoveInfo {
+	rank := func(id string) int {
+		if t, ok := tiers[id]; ok {
+			return t.Rank
+		}
+		return -1
+	}
+	paths := make([]events.Path, len(op.Group.RelPaths))
+	for i, p := range op.Group.RelPaths {
+		paths[i] = events.Path(p)
+	}
+	return events.MoveInfo{
+		Kind: string(op.Kind), Reason: op.Reason, Rule: op.Group.MatchedRule,
+		Src: op.SrcTierID, SrcRank: rank(op.SrcTierID), Dst: op.DstTierID, DstRank: rank(op.DstTierID),
+		Size: op.Group.Size, Paths: paths, Rescue: op.RescueReadOnly,
+	}
 }
 
 func moveInodeGroup(

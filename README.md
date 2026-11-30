@@ -103,6 +103,25 @@ sudo g33k-storage run --recall-small-files s3-archive --max-bytes 10GiB
 
 ---
 
+## Events
+
+With `events.dir` set, g33k-storage appends one JSON object per line to `YYYY-MM-DD.ndjson` (UTC) in that directory, for dashboards and other readers:
+
+| `type` | Content |
+|---|---|
+| `run_start`, `run_planned`, `run_end` | Every non-dry run, including runs that fail before moving anything. `run_end.status` is `ok`, `partial`, `failed`, `cancelled` or `drained`. |
+| `move`, `move_failed`, `move_skipped` | One per move: cause, reason, rule, tiers and their ranks, size, paths, duration, error |
+| `unit_result` | systemd's verdict on the service, for failed starts and kills |
+| `tier_usage` | State and usage of every tier, from `g33k-events-usage.timer` |
+
+- Create the directory once, e.g. `install -d -m 2750 -g <reader group> <dir>`. It is never created automatically, so an unmounted filesystem cannot redirect events elsewhere.
+- `(run_id, seq)` is unique, so files can be re-read safely. Skip blank and malformed lines, and ignore a last line without a newline until it is complete.
+- Hardlinked names move together and share one event. A path that is not valid UTF-8 is `{"b64": "..."}` instead of a string.
+- Recording is best effort: errors are logged once and never affect a move or the exit code. Events are not fsynced.
+- Never test or take `lock_path` from a reader: it can make a starting run fail.
+
+---
+
 ## Stopping the Mover
 
 | Signal | Effect |
@@ -126,7 +145,7 @@ g33k-storage validate --config /etc/g33k-storage/config.yaml
 g33k-storage match-rule --config /etc/g33k-storage/config.yaml --size 12MiB "photos/2026/IMG_001.jpg" "media/movies/Film/Film.mkv"
 
 # 2. Inspect tier capacity, watermarks, Btrfs unallocated % & hidden resize slack
-g33k-storage status --config /etc/g33k-storage/config.yaml
+g33k-storage status --config /etc/g33k-storage/config.yaml   # --json for machine-readable output
 
 # 3. Read-only pre-merge collision audit across pools (supports --pre-stage)
 sudo g33k-storage audit-collisions --config /etc/g33k-storage/config.yaml --hash-local

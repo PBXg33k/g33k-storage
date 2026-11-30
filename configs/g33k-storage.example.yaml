@@ -11,6 +11,12 @@ database_snapshot:
   keep_daily: 7
 lock_path: /run/g33k-storage/mover.lock
 
+# Optional: record moves, failures, runs and tier usage as daily NDJSON files. The directory must exist and is never
+# created. Paths reveal library contents: give readers access through the directory's group (mode 2750).
+# events:
+#   dir: /mnt/nvme-hot/.g33k-storage/events
+#   retention_days: 90
+
 mergerfs:
   passthrough_io: rw
   create_policy: ff

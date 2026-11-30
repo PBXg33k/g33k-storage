@@ -8,10 +8,13 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/PBXg33k/g33k-storage/internal/config"
+	"github.com/PBXg33k/g33k-storage/internal/events"
 	"github.com/PBXg33k/g33k-storage/internal/mover"
 	"github.com/PBXg33k/g33k-storage/internal/planner"
 	"github.com/PBXg33k/g33k-storage/internal/store"
@@ -55,14 +58,24 @@ func runMover(args []string) int {
 		close(drain)
 	}()
 
-	code, err := moveOnce(ctx, *cfgPath, *maxBytes, tfFlags, mover.Options{DryRun: *dryRun, Drain: drain})
+	r := &moverRun{opts: mover.Options{DryRun: *dryRun, Drain: drain}, started: time.Now()}
+	code, err := r.moveOnce(ctx, *cfgPath, *maxBytes, tfFlags)
 	if err != nil {
 		log.Print(err)
 	}
+	r.end(code, err)
 	return code
 }
 
-func moveOnce(ctx context.Context, cfgPath, maxBytes string, tfFlags *targetFilterFlags, opts mover.Options) (int, error) {
+type moverRun struct {
+	opts    mover.Options
+	started time.Time
+	stage   string
+	sum     *mover.Summary
+}
+
+func (r *moverRun) moveOnce(ctx context.Context, cfgPath, maxBytes string, tfFlags *targetFilterFlags) (int, error) {
+	opts := &r.opts
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return 1, fmt.Errorf("config error: %w", err)
@@ -90,6 +103,19 @@ func moveOnce(ctx context.Context, cfgPath, maxBytes string, tfFlags *targetFilt
 		)
 	}
 
+	if !opts.DryRun {
+		opts.Events = events.New(cfg.Events.Dir)
+	}
+	start := &events.RunStart{PID: os.Getpid(), Trigger: "manual", InvocationID: serviceInvocationID()}
+	if !filter.IsZero() {
+		start.Filter = filter.String()
+	}
+	if start.InvocationID != "" {
+		start.Trigger = "service"
+	}
+	opts.Events.Emit(start)
+
+	r.stage = "open_db"
 	var st *store.Store
 	if opts.DryRun {
 		st, _ = openStoreReadOptional(cfg)
@@ -105,6 +131,8 @@ func moveOnce(ctx context.Context, cfgPath, maxBytes string, tfFlags *targetFilt
 			return 1, fmt.Errorf("state DB %s is corrupt, refusing to run (restore a snapshot: see 'g33k-storage db'): %w", cfg.DatabasePath, err)
 		}
 	}
+	r.stage = "plan"
+	planStart := time.Now()
 	plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{Filter: filter})
 	if err != nil {
 		return 1, fmt.Errorf("plan error: %w", err)
@@ -116,7 +144,18 @@ func moveOnce(ctx context.Context, cfgPath, maxBytes string, tfFlags *targetFilt
 	for _, l := range minFileSizeLines(plan) {
 		log.Print(l)
 	}
-	sum, err := mover.ExecuteWithOptions(ctx, cfg, st, plan, opts)
+	planned := &events.RunPlanned{
+		PlannedMoves: len(plan.Moves), PlannedBytes: plan.TotalBytes,
+		PlanMS: time.Since(planStart).Milliseconds(), DegradedTiers: plan.DegradedTiers,
+	}
+	for _, t := range cfg.Tiers {
+		planned.Tiers = append(planned.Tiers, events.TierRank{ID: t.ID, Rank: t.Rank})
+	}
+	opts.Events.Emit(planned)
+
+	r.stage = "execute"
+	sum, err := mover.ExecuteWithOptions(ctx, cfg, st, plan, *opts)
+	r.sum = sum
 	if err != nil {
 		if sum != nil && errors.Is(err, context.Canceled) {
 			log.Printf("stopped: %s", summaryLine(sum))
@@ -136,6 +175,40 @@ func moveOnce(ctx context.Context, cfgPath, maxBytes string, tfFlags *targetFilt
 		return 3, nil
 	}
 	return 0, nil
+}
+
+func (r *moverRun) end(code int, err error) {
+	ev := &events.RunEnd{
+		Status: events.StatusOK, Stage: r.stage, ExitCode: code,
+		DurationMS: time.Since(r.started).Milliseconds(),
+	}
+	if s := r.sum; s != nil {
+		ev.Attempted, ev.Succeeded, ev.Failed = s.Attempted, s.Succeeded, s.Failed
+		ev.SkippedOpen, ev.SkippedOther, ev.BytesMoved = s.SkippedOpen, s.SkippedOther, s.BytesMoved
+		if s.Failed > 0 {
+			ev.Status = events.StatusPartial
+		}
+		if s.Drained {
+			ev.Status = events.StatusDrained
+		}
+	}
+	if err != nil {
+		ev.Error = err.Error()
+		ev.Status = events.StatusFailed
+		if errors.Is(err, context.Canceled) {
+			ev.Status = events.StatusCancelled
+		}
+	}
+	r.opts.Events.Emit(ev)
+}
+
+// serviceInvocationID returns systemd's invocation ID when this process was started by g33k-mover's
+// unit. Shells started by systemd pass the variable on too, hence the PID check.
+func serviceInvocationID() string {
+	if os.Getenv("SYSTEMD_EXEC_PID") != strconv.Itoa(os.Getpid()) {
+		return ""
+	}
+	return os.Getenv("INVOCATION_ID")
 }
 
 func summaryLine(sum *mover.Summary) string {

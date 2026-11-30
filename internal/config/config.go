@@ -22,12 +22,19 @@ type Config struct {
 	DatabaseMount    string                 `yaml:"database_mount,omitempty"`
 	DatabaseSnapshot DatabaseSnapshotConfig `yaml:"database_snapshot,omitempty"`
 	LockPath         string                 `yaml:"lock_path"`
+	Events           EventsConfig           `yaml:"events,omitempty"`
 	MergerFS         MergerFSConfig         `yaml:"mergerfs"`
 	CriticalSync     CriticalSyncConfig     `yaml:"critical_sync"`
 	Tiers            []TierConfig           `yaml:"tiers"`
 	Rules            []PathRule             `yaml:"rules"`
 	Heat             HeatConfig             `yaml:"heat"`
 	Mover            MoverConfig            `yaml:"mover"`
+}
+
+// EventsConfig enables recording moves, runs and tier usage as NDJSON files (package events).
+type EventsConfig struct {
+	Dir           string `yaml:"dir"` // must already exist; empty disables events
+	RetentionDays int    `yaml:"retention_days"`
 }
 
 type DatabaseSnapshotConfig struct {
@@ -176,6 +183,10 @@ func Parse(raw []byte) (*Config, error) {
 	return &cfg, nil
 }
 
+func isWithin(path, dir string) bool {
+	return path == dir || strings.HasPrefix(path, strings.TrimSuffix(dir, "/")+"/")
+}
+
 func (c *Config) NormalizeAndValidate() error {
 	if c.MergedMount == "" {
 		c.MergedMount = "/mnt/storage"
@@ -207,6 +218,21 @@ func (c *Config) NormalizeAndValidate() error {
 	}
 	if c.LockPath == "" {
 		c.LockPath = "/run/g33k-storage/mover.lock"
+	}
+	if c.Events.RetentionDays < 0 {
+		return fmt.Errorf("invalid events.retention_days %d (must be >= 0)", c.Events.RetentionDays)
+	}
+	if c.Events.RetentionDays == 0 {
+		c.Events.RetentionDays = 90
+	}
+	if c.Events.Dir != "" {
+		if !filepath.IsAbs(c.Events.Dir) {
+			return fmt.Errorf("events.dir %q must be absolute", c.Events.Dir)
+		}
+		c.Events.Dir = filepath.Clean(c.Events.Dir)
+		if isWithin(c.Events.Dir, filepath.Clean(c.MergedMount)) {
+			return fmt.Errorf("events.dir %s must not be inside merged_mount", c.Events.Dir)
+		}
 	}
 	if c.MergerFS.PassthroughIO == "" {
 		c.MergerFS.PassthroughIO = "rw"
@@ -243,6 +269,9 @@ func (c *Config) NormalizeAndValidate() error {
 			t.StorageRoot = filepath.Join(t.MountPoint, "storage")
 		} else {
 			t.StorageRoot = filepath.Clean(t.StorageRoot)
+		}
+		if c.Events.Dir != "" && isWithin(c.Events.Dir, t.StorageRoot) {
+			return fmt.Errorf("events.dir %s must not be inside storage_root of tier %s", c.Events.Dir, t.ID)
 		}
 		t.MergerFSMode = strings.ToUpper(strings.TrimSpace(t.MergerFSMode))
 		if t.MergerFSMode == "" {

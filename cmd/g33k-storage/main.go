@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -25,6 +24,7 @@ import (
 	"github.com/PBXg33k/g33k-storage/internal/heatd"
 	"github.com/PBXg33k/g33k-storage/internal/planner"
 	"github.com/PBXg33k/g33k-storage/internal/store"
+	"github.com/PBXg33k/g33k-storage/internal/tierstat"
 	"golang.org/x/sys/unix"
 )
 
@@ -67,6 +67,8 @@ func main() {
 		runBeesGuard(args)
 	case "db":
 		runDB(args)
+	case "events":
+		runEvents(args)
 	case "-h", "--help", "help":
 		printUsage()
 	default:
@@ -95,6 +97,7 @@ Commands:
   dedup            BLAKE3 cross-tier duplicate check + same-tier Btrfs FIDEDUPERANGE
   boost            Manually boost heat score of a relative path to queue promotion
   db               State DB: 'restore', 'snapshot', 'check' or 'init' (tmpfs-backed DB)
+  events           Record 'usage' or a service's 'unit-result' in the events directory
   bees-guard       Verify Btrfs unallocated space (> min_unallocated_pct) and gate beesd
 `)
 }
@@ -182,6 +185,7 @@ func runMatchRule(args []string) {
 func runStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	cfgPath := fs.String("config", defaultConfigPath, "Path to config.yaml")
+	asJSON := fs.Bool("json", false, "Emit tier state as JSON")
 	_ = fs.Parse(args)
 
 	cfg, err := config.Load(*cfgPath)
@@ -192,9 +196,18 @@ func runStatus(args []string) {
 		fmt.Fprintf(os.Stderr, "CONFIG WARNING: %s\n", w)
 	}
 
+	stats := tierstat.Collect(cfg, tierstat.Inspect, tierstat.DefaultTimeout)
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(stats)
+		return
+	}
+
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "TIER\tRANK\tMFS\tUSED / TOTAL\tUSE%\tWATERMARKS\tMIN FILE\tUNALLOCATED\tSLACK\tSTATUS")
-	for _, t := range cfg.Tiers {
+	for _, s := range stats {
+		t, u := s.Config, s.Usage
 		mode := t.MergerFSMode
 		minFile := "-"
 		if t.MinFileSizeParsed > 0 {
@@ -203,45 +216,27 @@ func runStatus(args []string) {
 				minFile += " (recall)"
 			}
 		}
-		u, err := btrfs.InspectTierMount(t.MountPoint, t.FSType, t.RequiresMountPoint())
-		if err != nil {
-			label := "MISSING"
-			if errors.Is(err, btrfs.ErrNotMountPoint) {
-				label = "UNMOUNTED"
-			}
-			fmt.Fprintf(tw, "%s\t%d\t%s\t-\t-\t-\t%s\t-\t-\t%s (%v)\n", t.ID, t.Rank, mode, minFile, label, err)
+		if s.Err != nil {
+			fmt.Fprintf(tw, "%s\t%d\t%s\t-\t-\t-\t%s\t-\t-\t%s (%v)\n", t.ID, t.Rank, mode, minFile, s.State, s.Err)
 			continue
 		}
-		unalloc := "-"
-		slack := "-"
-		status := "OK"
 		if !t.ReadOnly && u.KernelReadOnly {
 			mode = "RO!"
-			status = "DEGRADED_RO"
 		}
+		unalloc, slack, wm := "-", "-", "-"
 		if u.HasBtrfsDetail {
 			unalloc = fmt.Sprintf("%s (%.1f%%)", humanize.IBytes(u.UnallocatedBytes), u.UnallocatedPct())
 			if u.SlackBytes > 0 {
 				slack = humanize.IBytes(u.SlackBytes)
-				if status == "OK" {
-					status = "RESIZE_SLACK_AVAILABLE"
-				}
-			}
-			if u.UnallocatedPct() < t.MinUnallocatedPct && status != "DEGRADED_RO" {
-				status = "LOW_UNALLOCATED"
 			}
 		}
-		wm := "-"
 		if !t.ReadOnly {
 			wm = fmt.Sprintf("%.0f%% -> %.0f%%", t.HighWatermarkPct, t.LowWatermarkPct)
-			if u.UsedPct() > t.HighWatermarkPct && status == "OK" {
-				status = "ABOVE_HIGH_WM"
-			}
 		}
 		fmt.Fprintf(tw, "%s\t%d\t%s\t%s / %s\t%.1f%%\t%s\t%s\t%s\t%s\t%s\n",
 			t.ID, t.Rank, mode,
 			humanize.IBytes(u.UsedBytes), humanize.IBytes(u.TotalBytes),
-			u.UsedPct(), wm, minFile, unalloc, slack, status,
+			u.UsedPct(), wm, minFile, unalloc, slack, s.State,
 		)
 	}
 	_ = tw.Flush()

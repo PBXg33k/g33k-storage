@@ -299,3 +299,24 @@ func TestRecallSmallFilesValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestEventsValidation(t *testing.T) {
+	for dir, ok := range map[string]bool{
+		"":                       true,
+		"/mnt/a/.g33k/events":    true,
+		"/mnt/a/storage2/events": true,
+		"relative/events":        false,
+		"/mnt/a/storage/events":  false,
+		"/mnt/a/storage":         false,
+		"/mnt/storage/events":    false,
+		"/mnt/a/x/../storage/ev": false,
+	} {
+		c := &config.Config{MergedMount: "/mnt/storage", Events: config.EventsConfig{Dir: dir},
+			Tiers: []config.TierConfig{{ID: "a", MountPoint: "/mnt/a", FSType: "btrfs", HighWatermarkPct: 90, LowWatermarkPct: 80}}}
+		if err := c.NormalizeAndValidate(); (err == nil) != ok {
+			t.Errorf("%q: err=%v", dir, err)
+		} else if ok && c.Events.RetentionDays != 90 {
+			t.Errorf("retention %d", c.Events.RetentionDays)
+		}
+	}
+}
