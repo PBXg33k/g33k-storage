@@ -28,6 +28,7 @@ Compiles to a single static Linux `amd64` binary (`CGO_ENABLED=0`) with zero ext
 
 ```bash
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/g33k-storage ./cmd/g33k-storage
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/g33k-statsd ./cmd/g33k-statsd
 CGO_ENABLED=0 go test -v ./...
 ```
 
@@ -119,6 +120,29 @@ With `events.dir` set, g33k-storage appends one JSON object per line to `YYYY-MM
 - Hardlinked names move together and share one event. A path that is not valid UTF-8 is `{"b64": "..."}` instead of a string.
 - Recording is best effort: errors are logged once and never affect a move or the exit code. Events are not fsynced.
 - Never test or take `lock_path` from a reader: it can make a starting run fail.
+
+### Statistics daemon
+
+`g33k-statsd` reads the events and serves totals and history as JSON. It needs read access to the events, write access to its database directory, and no privileges.
+
+```bash
+g33k-statsd serve --events <dir> --db <dir>/stats.db --timezone Europe/London
+```
+
+| Endpoint | Content | Parameters |
+|---|---|---|
+| `/api/v1/summary` | Totals by outcome, direction and kind | `from`, `to` (days, inclusive), `kind` |
+| `/api/v1/matrix` | Moved, from each tier to each tier | same |
+| `/api/v1/daily` | Totals by day, outcome and direction | same |
+| `/api/v1/moves` | Single moves, newest first | `outcome`, `kind`, `direction`, `src`, `dst`, `tier`, `run`, `from`, `to`, `limit`, `before` |
+| `/api/v1/runs` | Runs and failed starts, newest first, with progress of a running one | `limit`, `before` |
+| `/api/v1/usage`, `/api/v1/usage/daily` | Tiers now, and at the end of each day | `from`, `to` (daily only) |
+| `/api/v1/status`, `/healthz` | State of the daemon itself | |
+
+- **It has no access control and shows file names.** It listens on loopback by default; put it behind an authenticating proxy.
+- Direction compares tier ranks: `up` is to a faster tier. Moves within a rank are `lateral`.
+- Moves and runs are kept for a year, usage samples for 90 days, and daily totals forever. Back up `stats.db`: totals older than the event files cannot be rebuilt.
+- `g33k-statsd backfill --snapshot <state DB snapshot>` adds the moves made before events were recorded, as approximate. Run it once the first run was recorded; try `--dry-run` first.
 
 ---
 
