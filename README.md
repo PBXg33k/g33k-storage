@@ -46,8 +46,21 @@ CGO_ENABLED=0 go test -v ./...
    g33k-storage validate --config /etc/g33k-storage/config.yaml
    g33k-storage mergerfs fstab --config /etc/g33k-storage/config.yaml
    ```
-3. Install the systemd units from [configs/systemd/](configs/systemd/) and enable the read-heat collector and nightly mover timer:
+3. Install the systemd units from [configs/systemd/](configs/systemd/), adjusting mount paths in them (e.g. `/mnt/nvme-hot`), and run `sudo systemctl daemon-reload`.
+4. Create the state DB once. The live DB runs on a tmpfs and is restored from a snapshot at boot; services refuse to start without one, so a lost DB is never silently replaced by an empty one:
    ```bash
+   sudo systemctl start 'run-g33k\x2dstorage-db.mount'
+   sudo g33k-storage db init       # new installation
+   sudo g33k-storage db snapshot
+   ```
+   When upgrading from a DB stored elsewhere, stop `g33k-heatd` and the mover, check the old DB, and publish it instead of running `db init`:
+   ```bash
+   sudo g33k-storage db check --path /path/to/old/state.db
+   sudo g33k-storage db snapshot --from /path/to/old/state.db
+   ```
+5. Enable the state DB, its hourly snapshots, the read-heat collector and the nightly mover timer:
+   ```bash
+   sudo systemctl enable --now g33k-statedb.service g33k-statedb-snapshot.timer
    sudo systemctl enable --now g33k-heatd.service g33k-mover.timer
    ```
 
@@ -134,6 +147,10 @@ sudo g33k-storage bees-guard --config /etc/g33k-storage/config.yaml --enforce
 
 # 11. Mirror critical host configs & keys across healthy local Btrfs pools
 sudo g33k-storage sync-critical --config /etc/g33k-storage/config.yaml
+
+# 12. State DB: verify, or publish a snapshot now
+sudo g33k-storage db check --config /etc/g33k-storage/config.yaml
+sudo g33k-storage db snapshot --config /etc/g33k-storage/config.yaml
 ```
 
 ---
