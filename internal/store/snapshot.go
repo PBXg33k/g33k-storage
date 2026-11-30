@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -145,12 +146,27 @@ func Snapshot(src string, o SnapshotOptions) (path string, published bool, err e
 	meta := SnapshotMeta{CreatedUnix: o.Now.Unix(), SHA256: sum, Size: size, Counts: counts}
 
 	if prev := newestMeta(o.Dir); prev != nil {
-		if prev.SHA256 == sum {
-			return "", false, nil
+		unchanged := prev.SHA256 == sum
+		var guard error
+		if !unchanged && !o.Force {
+			guard = checkCollapse(prev.Counts, counts)
 		}
-		if !o.Force {
-			if err := checkCollapse(prev.Counts, counts); err != nil {
-				return "", false, err
+		if unchanged || guard != nil {
+			// Only an intact snapshot may suppress publishing. Restore skips damaged ones, so the live
+			// DB may legitimately descend from an older snapshot.
+			valid, verr := newestValidMeta(o.Dir)
+			if verr != nil {
+				return "", false, verr
+			}
+			if valid != nil {
+				if valid.SHA256 == sum {
+					return "", false, nil
+				}
+				if !o.Force {
+					if err := checkCollapse(valid.Counts, counts); err != nil {
+						return "", false, err
+					}
+				}
 			}
 		}
 	}
@@ -371,6 +387,44 @@ func newestMeta(dir string) *SnapshotMeta {
 		}
 	}
 	return nil
+}
+
+// newestValidMeta returns the metadata of the newest snapshot whose contents match its checksum, or nil
+// when there is none. Errors that say nothing about the snapshot itself (e.g. EMFILE) are returned, so
+// they can never weaken the collapse guard.
+func newestValidMeta(dir string) (*SnapshotMeta, error) {
+	for _, p := range listSnapshots(dir) {
+		m, err := readMeta(p)
+		if err == nil {
+			var sum string
+			if sum, err = gunzipSHA256(p); err == nil && sum == m.SHA256 {
+				return m, nil
+			}
+		}
+		var perr *os.PathError
+		if errors.As(err, &perr) && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.EIO) {
+			return nil, fmt.Errorf("verify snapshot %s: %w", p, err)
+		}
+		log.Printf("[db] ignoring damaged snapshot %s", p)
+	}
+	return nil, nil
+}
+
+func gunzipSHA256(snap string) (string, error) {
+	in, err := os.Open(snap)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	gz, err := gzip.NewReader(in)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, gz); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func snapshotNames(dir string) []string {

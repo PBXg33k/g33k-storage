@@ -205,3 +205,80 @@ func TestConcurrentWritersLoseNothingDuringSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSnapshotAfterFallbackRestore(t *testing.T) {
+	src, snaps := filepath.Join(t.TempDir(), "state.db"), t.TempDir()
+	st := seed(t, src, 10)
+	defer st.Close()
+	if _, _, err := Snapshot(src, opts(snaps, t0)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		_ = st.RecordMove("demote", fmt.Sprint(i), "a", "b", 1, "h")
+	}
+	newest, _, err := Snapshot(src, opts(snaps, t0.Add(time.Hour)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := os.ReadFile(newest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newest, []byte("damaged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(t.TempDir(), "state.db")
+	if _, err := Restore(live, snaps); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := Open(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	_ = st2.RecordMove("demote", "new", "a", "b", 1, "h")
+
+	// An intact newest snapshot still guards against a collapsed DB.
+	if err := os.WriteFile(newest, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Snapshot(live, opts(snaps, t0.Add(2*time.Hour))); err == nil {
+		t.Fatal("collapse guard must hold against an intact snapshot")
+	}
+	// So does one that cannot be read for an unrelated reason.
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(newest, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Snapshot(live, opts(snaps, t0.Add(2*time.Hour))); err == nil {
+			t.Fatal("unreadable snapshot must not weaken the guard")
+		}
+		_ = os.Chmod(newest, 0o600)
+	}
+	// A damaged one does not block the DB restored from its predecessor.
+	if err := os.WriteFile(newest, []byte("damaged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, pub, err := Snapshot(live, opts(snaps, t0.Add(2*time.Hour))); err != nil || !pub {
+		t.Fatalf("pub=%v err=%v", pub, err)
+	}
+}
+
+func TestUnchangedDBReplacesDamagedSnapshot(t *testing.T) {
+	live, snaps := filepath.Join(t.TempDir(), "state.db"), t.TempDir()
+	st := seed(t, live, 5)
+	defer st.Close()
+	p, _, err := Snapshot(live, opts(snaps, t0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both copies of the first snapshot are damaged.
+	for _, f := range []string{p, filepath.Join(snaps, "daily", filepath.Base(p))} {
+		if err := os.WriteFile(f, []byte("damaged"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, pub, err := Snapshot(live, opts(snaps, t0.Add(time.Hour))); err != nil || !pub {
+		t.Fatalf("pub=%v err=%v", pub, err)
+	}
+}
