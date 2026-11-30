@@ -1,0 +1,15 @@
+[Unit]
+Description=g33k-storage state DB (restore to tmpfs at start, snapshot at stop)
+RequiresMountsFor=/run/g33k-storage/db /mnt/nvme-hot
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=SQLITE_TMPDIR=/run/g33k-storage/db
+ExecStart=/usr/local/bin/g33k-storage db restore --config /etc/g33k-storage/config.yaml
+# heatd and the mover are ordered After= this unit, so at shutdown this runs once both have stopped.
+ExecStop=/usr/local/bin/g33k-storage db snapshot --config /etc/g33k-storage/config.yaml
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target

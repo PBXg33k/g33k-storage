@@ -130,19 +130,25 @@ func Execute(ctx context.Context, cfg *config.Config, st *store.Store, plan *pla
 		if st != nil {
 			for _, rp := range op.Group.RelPaths {
 				if !op.RescueReadOnly {
-					_ = st.DeleteHash(op.SrcTierID, rp)
+					if err := st.DeleteHash(op.SrcTierID, rp); err != nil {
+						log.Printf("[mover] state DB: delete hash %s: %v", rp, err)
+					}
 				}
 				if digestHex != "" {
 					mtimeNs := op.Group.MtimeSec*1e9 + op.Group.MtimeNsec
-					_ = st.UpsertHash(store.HashRecord{
+					if err := st.UpsertHash(store.HashRecord{
 						TierID:  op.DstTierID,
 						RelPath: rp,
 						Size:    op.Group.Size,
 						MtimeNs: mtimeNs,
 						Blake3:  digestHex,
-					})
+					}); err != nil {
+						log.Printf("[mover] state DB: record hash %s: %v", rp, err)
+					}
 				}
-				_ = st.RecordMove(string(op.Kind), rp, op.SrcTierID, op.DstTierID, op.Group.Size, digestHex)
+				if err := st.RecordMove(string(op.Kind), rp, op.SrcTierID, op.DstTierID, op.Group.Size, digestHex); err != nil {
+					log.Printf("[mover] state DB: record move %s: %v", rp, err)
+				}
 			}
 		}
 

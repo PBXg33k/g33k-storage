@@ -14,15 +14,25 @@ import (
 )
 
 type Config struct {
-	MergedMount  string             `yaml:"merged_mount"`
-	DatabasePath string             `yaml:"database_path"`
-	LockPath     string             `yaml:"lock_path"`
-	MergerFS     MergerFSConfig     `yaml:"mergerfs"`
-	CriticalSync CriticalSyncConfig `yaml:"critical_sync"`
-	Tiers        []TierConfig       `yaml:"tiers"`
-	Rules        []PathRule         `yaml:"rules"`
-	Heat         HeatConfig         `yaml:"heat"`
-	Mover        MoverConfig        `yaml:"mover"`
+	MergedMount  string `yaml:"merged_mount"`
+	DatabasePath string `yaml:"database_path"`
+	// DatabaseMount, when set, must be a mounted filesystem containing DatabasePath, and the DB must
+	// already exist there. Prevents silently creating an empty DB before a tmpfs-backed one is restored.
+	DatabaseMount    string                 `yaml:"database_mount,omitempty"`
+	DatabaseSnapshot DatabaseSnapshotConfig `yaml:"database_snapshot,omitempty"`
+	LockPath         string                 `yaml:"lock_path"`
+	MergerFS         MergerFSConfig         `yaml:"mergerfs"`
+	CriticalSync     CriticalSyncConfig     `yaml:"critical_sync"`
+	Tiers            []TierConfig           `yaml:"tiers"`
+	Rules            []PathRule             `yaml:"rules"`
+	Heat             HeatConfig             `yaml:"heat"`
+	Mover            MoverConfig            `yaml:"mover"`
+}
+
+type DatabaseSnapshotConfig struct {
+	Dir        string `yaml:"dir"`
+	KeepHourly int    `yaml:"keep_hourly"`
+	KeepDaily  int    `yaml:"keep_daily"`
 }
 
 type CriticalSyncConfig struct {
@@ -159,6 +169,28 @@ func (c *Config) NormalizeAndValidate() error {
 	}
 	if c.DatabasePath == "" {
 		c.DatabasePath = "/var/lib/g33k-storage/state.db"
+	}
+	c.DatabasePath = filepath.Clean(c.DatabasePath)
+	if c.DatabaseMount != "" {
+		c.DatabaseMount = filepath.Clean(c.DatabaseMount)
+		if !strings.HasPrefix(c.DatabasePath, c.DatabaseMount+string(filepath.Separator)) {
+			return fmt.Errorf("database_path %s must be inside database_mount %s", c.DatabasePath, c.DatabaseMount)
+		}
+		if !filepath.IsAbs(c.DatabaseSnapshot.Dir) {
+			return fmt.Errorf("database_mount requires an absolute database_snapshot.dir")
+		}
+	}
+	if c.DatabaseSnapshot.Dir != "" {
+		c.DatabaseSnapshot.Dir = filepath.Clean(c.DatabaseSnapshot.Dir)
+		if c.DatabaseMount != "" && strings.HasPrefix(c.DatabaseSnapshot.Dir+string(filepath.Separator), c.DatabaseMount+string(filepath.Separator)) {
+			return fmt.Errorf("database_snapshot.dir must not be inside database_mount")
+		}
+		if c.DatabaseSnapshot.KeepHourly <= 0 {
+			c.DatabaseSnapshot.KeepHourly = 24
+		}
+		if c.DatabaseSnapshot.KeepDaily <= 0 {
+			c.DatabaseSnapshot.KeepDaily = 7
+		}
 	}
 	if c.LockPath == "" {
 		c.LockPath = "/run/g33k-storage/mover.lock"

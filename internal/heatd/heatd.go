@@ -24,6 +24,9 @@ type pidVerdict struct {
 	expires time.Time
 }
 
+// maxPending bounds events kept while the DB is unavailable.
+const maxPending = 50_000
+
 type Daemon struct {
 	cfg   *config.Config
 	store *store.Store
@@ -53,6 +56,9 @@ func New(cfg *config.Config, st *store.Store) *Daemon {
 }
 
 func (d *Daemon) Run(ctx context.Context) error {
+	if err := CheckDatabaseNotWatched(d.cfg); err != nil {
+		return err
+	}
 	fanFd, err := unix.FanotifyInit(
 		unix.FAN_CLASS_NOTIF|unix.FAN_CLOEXEC|unix.FAN_NONBLOCK,
 		unix.O_RDONLY|unix.O_LARGEFILE,
@@ -127,6 +133,11 @@ func (d *Daemon) refreshMarks(fanFd int, logSuccess bool) {
 			if logSuccess {
 				log.Printf("[heatd] skipping missing mount %s (%s): %v", t.MountPoint, t.ID, err)
 			}
+			continue
+		}
+		// Tiers can be mounted (or the DB mount lost) after startup, so recheck before every mark.
+		if err := checkTier(d.cfg.DatabasePath, t.MountPoint); err != nil {
+			log.Printf("[heatd] NOT watching %s (tier=%s): %v", t.MountPoint, t.ID, err)
 			continue
 		}
 		err := unix.FanotifyMark(
@@ -297,6 +308,28 @@ func (d *Daemon) flush() {
 	d.batchMu.Unlock()
 
 	if err := d.store.RecordReadBatch(events, time.Now().Unix(), d.cfg.Heat.HalfLifeHours); err != nil {
-		log.Printf("[heatd] error flushing %d read events: %v", len(events), err)
+		kept := d.requeue(events)
+		log.Printf("[heatd] error flushing %d read events (%d requeued): %v", len(events), kept, err)
 	}
+}
+
+// requeue merges events from a failed flush back into pending, dropping new paths beyond maxPending.
+func (d *Daemon) requeue(events []store.ReadEvent) int {
+	d.batchMu.Lock()
+	defer d.batchMu.Unlock()
+	kept := 0
+	for _, ev := range events {
+		if cur, ok := d.pending[ev.RelPath]; ok {
+			cur.Count += ev.Count // keep the newer TierID
+			kept++
+			continue
+		}
+		if len(d.pending) >= maxPending {
+			continue
+		}
+		e := ev
+		d.pending[ev.RelPath] = &e
+		kept++
+	}
+	return kept
 }

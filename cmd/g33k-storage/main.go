@@ -66,6 +66,8 @@ func main() {
 		runBoost(args)
 	case "bees-guard":
 		runBeesGuard(args)
+	case "db":
+		runDB(args)
 	case "-h", "--help", "help":
 		printUsage()
 	default:
@@ -93,6 +95,7 @@ Commands:
   sync-critical    Mirror critical configs/keys (0700) across all healthy local Btrfs pools
   dedup            BLAKE3 cross-tier duplicate check + same-tier Btrfs FIDEDUPERANGE
   boost            Manually boost heat score of a relative path to queue promotion
+  db               State DB: 'restore', 'snapshot', 'check' or 'init' (tmpfs-backed DB)
   bees-guard       Verify Btrfs unallocated space (> min_unallocated_pct) and gate beesd
 `)
 }
@@ -225,7 +228,7 @@ func runStatus(args []string) {
 	_ = tw.Flush()
 
 	if _, err := os.Stat(cfg.DatabasePath); err == nil {
-		if st, err := store.Open(cfg.DatabasePath); err == nil {
+		if st, err := openStore(cfg); err == nil {
 			defer st.Close()
 			hf, hh, hm, serr := st.Stats()
 			if serr == nil {
@@ -253,7 +256,7 @@ func runPlan(args []string) {
 		log.Fatalf("flag error: %v", err)
 	}
 
-	st, err := openStoreReadOptional(cfg.DatabasePath)
+	st, err := openStoreReadOptional(cfg)
 	if err != nil {
 		log.Printf("note: running stateless plan (DB unavailable: %v)", err)
 	}
@@ -361,9 +364,9 @@ func runMover(args []string) {
 
 	var st *store.Store
 	if *dryRun {
-		st, _ = openStoreReadOptional(cfg.DatabasePath)
+		st, _ = openStoreReadOptional(cfg)
 	} else {
-		st, err = store.Open(cfg.DatabasePath)
+		st, err = openStore(cfg)
 		if err != nil {
 			log.Fatalf("open state DB %s: %v", cfg.DatabasePath, err)
 		}
@@ -375,6 +378,11 @@ func runMover(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if st != nil {
+		if err := st.QuickCheck(); err != nil {
+			log.Fatalf("state DB %s is corrupt, refusing to run (restore a snapshot: see 'g33k-storage db'): %v", cfg.DatabasePath, err)
+		}
+	}
 	plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{Filter: filter})
 	if err != nil {
 		log.Fatalf("plan error: %v", err)
@@ -408,11 +416,17 @@ func runHeatd(args []string) {
 	if err != nil {
 		log.Fatalf("config error: %v", err)
 	}
-	st, err := store.Open(cfg.DatabasePath)
+	if err := heatd.CheckDatabaseNotWatched(cfg); err != nil {
+		log.Fatalf("heatd refuses to start: %v", err)
+	}
+	st, err := openStore(cfg)
 	if err != nil {
 		log.Fatalf("open state DB %s: %v", cfg.DatabasePath, err)
 	}
 	defer st.Close()
+	if err := st.QuickCheck(); err != nil {
+		log.Fatalf("state DB %s is corrupt: %v", cfg.DatabasePath, err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -444,9 +458,9 @@ func runDedup(args []string) {
 
 	var st *store.Store
 	if *dryRun {
-		st, _ = openStoreReadOptional(cfg.DatabasePath)
+		st, _ = openStoreReadOptional(cfg)
 	} else {
-		st, err = store.Open(cfg.DatabasePath)
+		st, err = openStore(cfg)
 		if err != nil {
 			log.Fatalf("open state DB %s: %v", cfg.DatabasePath, err)
 		}
@@ -627,7 +641,7 @@ func runBoost(args []string) {
 	if err != nil {
 		log.Fatalf("config error: %v", err)
 	}
-	st, err := store.Open(cfg.DatabasePath)
+	st, err := openStore(cfg)
 	if err != nil {
 		log.Fatalf("open state DB %s: %v", cfg.DatabasePath, err)
 	}
@@ -726,9 +740,9 @@ func (f *targetFilterFlags) parse(cfg *config.Config) (planner.TargetFilter, err
 	return planner.ParseTargetFilter(cfg, *f.maxTier, f.includeTiers, f.excludeTiers, f.targetTiers)
 }
 
-func openStoreReadOptional(dbPath string) (*store.Store, error) {
-	if _, err := os.Stat(dbPath); err != nil {
+func openStoreReadOptional(cfg *config.Config) (*store.Store, error) {
+	if _, err := os.Stat(cfg.DatabasePath); err != nil {
 		return nil, err
 	}
-	return store.Open(dbPath)
+	return openStore(cfg)
 }

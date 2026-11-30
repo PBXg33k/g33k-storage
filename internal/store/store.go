@@ -43,7 +43,8 @@ func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir db dir: %w", err)
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	// IMMEDIATE transactions wait on busy_timeout; deferred read-then-write ones fail with BUSY_SNAPSHOT (517).
+	db, err := sql.Open("sqlite", dbPath+"?_txlock=immediate")
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
 	}
@@ -54,6 +55,7 @@ func Open(dbPath string) (*Store, error) {
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA busy_timeout=5000;",
 		"PRAGMA foreign_keys=ON;",
+		"PRAGMA temp_store=MEMORY;", // default is /var/tmp
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
@@ -106,6 +108,11 @@ CREATE TABLE IF NOT EXISTS move_history (
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
 	return &Store{db: db}, nil
+}
+
+// QuickCheck reports structural corruption. It is cheap enough to run at daemon/mover startup.
+func (s *Store) QuickCheck() error {
+	return checkPragma(s.db, "quick_check(3)")
 }
 
 func (s *Store) Close() error {

@@ -1,0 +1,11 @@
+[Unit]
+Description=g33k-storage state DB snapshot
+Requisite=g33k-statedb.service
+After=g33k-statedb.service
+
+[Service]
+Type=oneshot
+Environment=SQLITE_TMPDIR=/run/g33k-storage/db
+ExecStart=/usr/local/bin/g33k-storage db snapshot --config /etc/g33k-storage/config.yaml
+Nice=10
+IOSchedulingClass=idle

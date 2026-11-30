@@ -1,0 +1,8 @@
+[Unit]
+Description=g33k-storage live state DB (tmpfs)
+
+[Mount]
+What=tmpfs
+Where=/run/g33k-storage/db
+Type=tmpfs
+Options=size=2G,mode=0700,noswap,nodev,nosuid,noexec

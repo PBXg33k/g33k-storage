@@ -1,6 +1,14 @@
 # g33k-storage reference 5-tier configuration ("nas01" pseudo homelab setup)
 merged_mount: /mnt/storage
-database_path: /mnt/nvme-hot/.g33k-storage/state.db
+# The live state DB must NOT be on any tier mount: heatd watches whole mounts with fanotify, which
+# drops SQLite's POSIX locks and corrupts the DB (heatd refuses to start in that case).
+# This runs it on a dedicated tmpfs (run-g33k\x2dstorage-db.mount) with verified snapshots on disk.
+database_path: /run/g33k-storage/db/state.db
+database_mount: /run/g33k-storage/db
+database_snapshot:
+  dir: /mnt/nvme-hot/.g33k-storage/snapshots
+  keep_hourly: 24
+  keep_daily: 7
 lock_path: /run/g33k-storage/mover.lock
 
 mergerfs:

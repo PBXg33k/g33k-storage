@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly g33k-storage state DB snapshot
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=2m
+
+[Install]
+WantedBy=timers.target
