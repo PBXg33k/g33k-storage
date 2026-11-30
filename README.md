@@ -103,6 +103,21 @@ sudo g33k-storage run --recall-small-files s3-archive --max-bytes 10GiB
 
 ---
 
+## Stopping the Mover
+
+| Signal | Effect |
+|---|---|
+| `SIGUSR1` | **Drain:** finish the move in progress, start no more, end with the normal exit code. During planning, the plan finishes and nothing is moved. |
+| `SIGTERM`, `SIGINT` | Abort the copy in progress (the temp file is removed, the source is untouched) and exit 1. Also works while draining. |
+
+```bash
+sudo systemctl kill -s SIGUSR1 --kill-whom=main g33k-mover.service
+```
+
+The example unit passes `--drain-marker`, so a drained run skips `sync-critical` and `fstrim`. While a drained run is still finishing, a timer cannot start the next one: send `SIGTERM` if it has to end by a certain time.
+
+---
+
 ## CLI Reference
 
 ```bash

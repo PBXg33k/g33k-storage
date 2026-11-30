@@ -1177,3 +1177,17 @@ func TestZeroByteFilesIgnoredBySpaceDemotion(t *testing.T) {
 		t.Fatalf("expected only non-empty episode.mkv planned for space demotion, got %+v", plan.Moves)
 	}
 }
+
+func TestDrainRequestedBeforeFirstMove(t *testing.T) {
+	cfg := &config.Config{LockPath: filepath.Join(t.TempDir(), "mover.lock")}
+	drain := make(chan struct{})
+	close(drain)
+	plan := &planner.Plan{Moves: make([]planner.MoveOp, 2)}
+	sum, err := mover.ExecuteWithOptions(context.Background(), cfg, nil, plan, mover.Options{Drain: drain})
+	if err != nil || !sum.Drained || sum.Attempted != 0 {
+		t.Fatalf("sum=%+v err=%v", sum, err)
+	}
+	if _, err := os.Stat(cfg.LockPath); err == nil {
+		t.Fatal("a run drained during planning must not take the lock")
+	}
+}

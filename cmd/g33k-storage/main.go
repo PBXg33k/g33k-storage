@@ -23,7 +23,6 @@ import (
 	"github.com/PBXg33k/g33k-storage/internal/critical"
 	"github.com/PBXg33k/g33k-storage/internal/dedup"
 	"github.com/PBXg33k/g33k-storage/internal/heatd"
-	"github.com/PBXg33k/g33k-storage/internal/mover"
 	"github.com/PBXg33k/g33k-storage/internal/planner"
 	"github.com/PBXg33k/g33k-storage/internal/store"
 	"golang.org/x/sys/unix"
@@ -51,7 +50,7 @@ func main() {
 	case "plan":
 		runPlan(args)
 	case "run":
-		runMover(args)
+		os.Exit(runMover(args))
 	case "heatd":
 		runHeatd(args)
 	case "dedup":
@@ -372,89 +371,6 @@ func minFileSizeLines(plan *planner.Plan) []string {
 		))
 	}
 	return lines
-}
-
-func runMover(args []string) {
-	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	cfgPath := fs.String("config", defaultConfigPath, "Path to config.yaml")
-	dryRun := fs.Bool("dry-run", false, "Log moves without modifying filesystem")
-	maxBytes := fs.String("max-bytes", "", "Override mover.max_bytes_per_run (e.g. 200GiB)")
-	tfFlags := registerTargetFilterFlags(fs)
-	_ = fs.Parse(args)
-
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		log.Fatalf("config error: %v", err)
-	}
-	if *maxBytes != "" {
-		cfg.Mover.MaxBytesPerRun = *maxBytes
-		if err := cfg.NormalizeAndValidate(); err != nil {
-			log.Fatalf("flag error: %v", err)
-		}
-	}
-	filter, err := tfFlags.parse(cfg)
-	if err != nil {
-		log.Fatalf("flag error: %v", err)
-	}
-	if !filter.IsZero() {
-		activeIDs := filter.ActiveTierIDs(cfg)
-		if len(activeIDs) < 2 {
-			log.Printf("WARNING: target filter leaves only %d active tier (%s); cross-tier moves require >=2 active tiers (use --target-tiers to restrict only destination tiers)",
-				len(activeIDs), strings.Join(activeIDs, ", "))
-		}
-		log.Printf("target filter active (%s): active_tiers=[%s] allowed_targets=[%s]",
-			filter.String(),
-			strings.Join(activeIDs, ", "),
-			strings.Join(filter.AllowedTargetTierIDs(cfg), ", "),
-		)
-	}
-
-	var st *store.Store
-	if *dryRun {
-		st, _ = openStoreReadOptional(cfg)
-	} else {
-		st, err = openStore(cfg)
-		if err != nil {
-			log.Fatalf("open state DB %s: %v", cfg.DatabasePath, err)
-		}
-	}
-	if st != nil {
-		defer st.Close()
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
-	if st != nil {
-		if err := st.QuickCheck(); err != nil {
-			log.Fatalf("state DB %s is corrupt, refusing to run (restore a snapshot: see 'g33k-storage db'): %v", cfg.DatabasePath, err)
-		}
-	}
-	plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{Filter: filter})
-	if err != nil {
-		log.Fatalf("plan error: %v", err)
-	}
-	if len(plan.DegradedTiers) > 0 {
-		log.Printf("WARNING: degraded read-only tier(s) detected [%s] — routing waterfall around degraded tier(s)",
-			strings.Join(plan.DegradedTiers, ", "))
-	}
-	for _, l := range minFileSizeLines(plan) {
-		log.Print(l)
-	}
-	sum, err := mover.Execute(ctx, cfg, st, plan, *dryRun)
-	if err != nil {
-		log.Fatalf("mover failed: %v", err)
-	}
-	log.Printf("done: attempted=%d succeeded=%d skipped_open=%d failed=%d moved=%s",
-		sum.Attempted, sum.Succeeded, sum.SkippedOpen, sum.Failed, humanize.IBytes(sum.BytesMoved))
-	if sum.Failed > 0 {
-		os.Exit(1)
-	}
-	if len(plan.DegradedTiers) > 0 {
-		log.Printf("WARNING: exiting with code 3 to surface degraded read-only tier(s): [%s]",
-			strings.Join(plan.DegradedTiers, ", "))
-		os.Exit(3)
-	}
 }
 
 func runHeatd(args []string) {

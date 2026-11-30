@@ -3,6 +3,7 @@ package mover
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -36,13 +37,38 @@ type Summary struct {
 	SkippedOther int
 	Failed       int
 	BytesMoved   uint64
+	Drained      bool // stopped between moves because a drain was requested
+}
+
+type Options struct {
+	DryRun bool
+	// Drain, once closed, finishes the move in progress and starts no more. Unlike cancelling ctx it
+	// is not an error.
+	Drain <-chan struct{}
 }
 
 var tmpSeq uint64
 
 func Execute(ctx context.Context, cfg *config.Config, st *store.Store, plan *planner.Plan, dryRun bool) (*Summary, error) {
+	return ExecuteWithOptions(ctx, cfg, st, plan, Options{DryRun: dryRun})
+}
+
+func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store, plan *planner.Plan, opts Options) (*Summary, error) {
+	dryRun := opts.DryRun
 	sum := &Summary{}
 	if len(plan.Moves) == 0 {
+		return sum, nil
+	}
+	draining := func() bool {
+		select {
+		case <-opts.Drain:
+			return true
+		default:
+			return false
+		}
+	}
+	if draining() {
+		sum.Drained = true
 		return sum, nil
 	}
 
@@ -92,6 +118,10 @@ func Execute(ctx context.Context, cfg *config.Config, st *store.Store, plan *pla
 			return sum, ctx.Err()
 		default:
 		}
+		if draining() {
+			sum.Drained = true
+			return sum, nil
+		}
 
 		sum.Attempted++
 		srcTier, okSrc := tiersByID[op.SrcTierID]
@@ -118,6 +148,11 @@ func Execute(ctx context.Context, cfg *config.Config, st *store.Store, plan *pla
 		}
 
 		digestHex, err := moveInodeGroup(ctx, cfg, srcTier, dstTier, op, buf)
+		if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			log.Printf("[mover] stopped while copying %s (%s -> %s), source left in place", op.Group.RelPaths[0], op.SrcTierID, op.DstTierID)
+			sum.SkippedOther++
+			return sum, ctx.Err()
+		}
 		if err != nil {
 			log.Printf("[mover] ERROR moving %s (%s -> %s): %v", op.Group.RelPaths[0], op.SrcTierID, op.DstTierID, err)
 			sum.Failed++
