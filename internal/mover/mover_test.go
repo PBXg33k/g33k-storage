@@ -995,3 +995,127 @@ func TestTargetFilterIsolatesBrokenJuiceFSAndAllowsNVMeDemotion(t *testing.T) {
 		}
 	})
 }
+
+func TestJuiceFSDestinationSkipsWANReadbackWhileRecordingBlake3(t *testing.T) {
+	root := t.TempDir()
+	t0 := filepath.Join(root, "nvme-hot")
+	t4 := filepath.Join(root, "juicefs-mega")
+	for _, d := range []string{t0, t4} {
+		if err := os.MkdirAll(filepath.Join(d, "storage/mediastack/manga"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	rel := "mediastack/manga/Vol01.cbz"
+	srcPath := filepath.Join(t0, "storage", rel)
+	payload := []byte("manga-archive-payload-uploaded-to-juicefs-s3")
+	if err := os.WriteFile(srcPath, payload, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(srcPath, old, old)
+
+	// Note: mode 0200 (write-only, no read bits) when running as non-root proves mover does NOT
+	// re-open tmpPath for read-back on fs_type=juicefs when VerifyBlake3Remote is false,
+	// while failing with permission denied if VerifyBlake3Remote is true!
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(srcPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dbPath := filepath.Join(root, "state.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reqFalse := false
+	cfg := &config.Config{
+		DatabasePath: dbPath,
+		LockPath:     filepath.Join(root, "mover.lock"),
+		Tiers: []config.TierConfig{
+			{ID: "nvme-hot", Rank: 0, MountPoint: t0, StorageRoot: filepath.Join(t0, "storage"), FSType: "btrfs", RequireMountPoint: &reqFalse, HighWatermarkPct: 80, LowWatermarkPct: 70},
+			{ID: "juicefs-mega", Rank: 4, MountPoint: t4, StorageRoot: filepath.Join(t4, "storage"), FSType: "juicefs", RequireMountPoint: &reqFalse, HighWatermarkPct: 95, LowWatermarkPct: 90},
+		},
+		Mover: config.MoverConfig{
+			MinFileAgeMinutes:  1,
+			MinDemoteIdleDays:  map[int]float64{0: 7},
+			VerifyBlake3:       true,
+			VerifyBlake3Remote: false,
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+
+	inspector := func(mp, fsType string) (btrfs.Usage, error) {
+		if mp == t0 {
+			return btrfs.Usage{TotalBytes: 1000, UsedBytes: 900, FreeBytes: 100}, nil
+		}
+		return btrfs.Usage{TotalBytes: 100000, UsedBytes: 1000, FreeBytes: 99000}, nil
+	}
+
+	plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{InspectMount: inspector})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Moves) != 1 || plan.Moves[0].DstTierID != "juicefs-mega" {
+		t.Fatalf("expected 1 demotion to juicefs-mega, got %+v", plan.Moves)
+	}
+	// If running unprivileged, set Mode=0200 on planned group so any read-back open(tmpPath, O_RDONLY) would fail with EACCES
+	if os.Geteuid() != 0 {
+		plan.Moves[0].Group.Mode = 0o200
+	}
+
+	sum, err := mover.Execute(context.Background(), cfg, st, plan, false)
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if sum.Succeeded != 1 || sum.Failed != 0 {
+		t.Fatalf("expected Succeeded=1 Failed=0, got %+v", sum)
+	}
+
+	dstPath := filepath.Join(t4, "storage", rel)
+	info, err := os.Lstat(dstPath)
+	if err != nil || info.Size() != int64(len(payload)) {
+		t.Fatalf("expected destination %s size %d, err=%v", dstPath, len(payload), err)
+	}
+	if _, err := os.Lstat(srcPath); !os.IsNotExist(err) {
+		t.Fatalf("expected source %s removed after move", srcPath)
+	}
+
+	_, hashes, moves, err := st.Stats()
+	if err != nil || hashes != 1 || moves != 1 {
+		t.Fatalf("expected 1 BLAKE3 hash and 1 move recorded in state.db, got hashes=%d moves=%d err=%v", hashes, moves, err)
+	}
+
+	// Verify that enabling VerifyBlake3Remote=true DOES trigger read-back verification (failing on write-only 0200 mode)
+	if os.Geteuid() != 0 {
+		rel2 := "mediastack/manga/Vol02.cbz"
+		src2 := filepath.Join(t0, "storage", rel2)
+		if err := os.MkdirAll(filepath.Dir(src2), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(src2, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(src2, old, old)
+		cfg.Mover.VerifyBlake3Remote = true
+
+		plan2, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{InspectMount: inspector})
+		if err != nil || len(plan2.Moves) != 1 {
+			t.Fatalf("expected 1 planned move for Vol02, got %+v err=%v", plan2, err)
+		}
+		plan2.Moves[0].Group.Mode = 0o200
+		sum2, err := mover.Execute(context.Background(), cfg, st, plan2, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum2.Failed != 1 {
+			t.Fatalf("expected VerifyBlake3Remote=true to attempt read-back and fail on 0200 temp file, got %+v", sum2)
+		}
+	}
+}
+

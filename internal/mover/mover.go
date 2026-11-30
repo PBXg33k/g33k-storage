@@ -220,6 +220,7 @@ func moveInodeGroup(
 	var written int64
 	const fadviseWindow = 32 * 1024 * 1024
 	var lastAdvise int64
+	isRemoteJuiceFS := dstTier.FSType == "juicefs"
 
 	for {
 		select {
@@ -242,7 +243,9 @@ func moveInodeGroup(
 			written += int64(nw)
 			if written-lastAdvise >= fadviseWindow {
 				_ = unix.Fadvise(int(srcFile.Fd()), lastAdvise, written-lastAdvise, unix.FADV_DONTNEED)
-				_ = unix.Fadvise(int(dstFile.Fd()), lastAdvise, written-lastAdvise, unix.FADV_DONTNEED)
+				if !isRemoteJuiceFS {
+					_ = unix.Fadvise(int(dstFile.Fd()), lastAdvise, written-lastAdvise, unix.FADV_DONTNEED)
+				}
 				lastAdvise = written
 			}
 		}
@@ -278,19 +281,32 @@ func moveInodeGroup(
 		return "", fmt.Errorf("fsync temp: %w", err)
 	}
 	_ = unix.Fadvise(int(srcFile.Fd()), 0, 0, unix.FADV_DONTNEED)
-	_ = unix.Fadvise(int(dstFile.Fd()), 0, 0, unix.FADV_DONTNEED)
+	if !isRemoteJuiceFS {
+		_ = unix.Fadvise(int(dstFile.Fd()), 0, 0, unix.FADV_DONTNEED)
+	}
 	if err := dstFile.Close(); err != nil {
 		return "", fmt.Errorf("close temp: %w", err)
 	}
 
-	// Optional read-back BLAKE3 verification on destination before rename
-	if cfg.Mover.VerifyBlake3 {
+	// Destination verification before atomic rename:
+	// - Local/LAN block tiers: drop page cache and read back full BLAKE3 digest from disk.
+	// - JuiceFS S3 tiers: Sync()+Close() synchronously commits authenticated S3 blocks + metadata;
+	//   avoid re-downloading the entire file over WAN unless verify_blake3_remote is enabled.
+	if cfg.Mover.VerifyBlake3 && (!isRemoteJuiceFS || cfg.Mover.VerifyBlake3Remote) {
 		dstDigest, err := hashFile(tmpPath, buf)
 		if err != nil {
 			return "", fmt.Errorf("verify destination hash: %w", err)
 		}
 		if dstDigest != digestHex {
 			return "", fmt.Errorf("BLAKE3 mismatch after copy: src=%s dst=%s", digestHex, dstDigest)
+		}
+	} else if isRemoteJuiceFS {
+		dstInfo, err := os.Lstat(tmpPath)
+		if err != nil {
+			return "", fmt.Errorf("stat committed temp %s: %w", tmpPath, err)
+		}
+		if dstInfo.Size() != written {
+			return "", fmt.Errorf("destination size mismatch after close: wrote=%d got=%d", written, dstInfo.Size())
 		}
 	}
 

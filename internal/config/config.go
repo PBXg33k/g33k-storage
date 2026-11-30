@@ -112,6 +112,7 @@ type MoverConfig struct {
 	MinDemoteIdleDays   map[int]float64 `yaml:"min_demote_idle_days"`
 	MaxBytesPerRun      string          `yaml:"max_bytes_per_run"`
 	VerifyBlake3        bool            `yaml:"verify_blake3"`
+	VerifyBlake3Remote  bool            `yaml:"verify_blake3_remote,omitempty"`
 	PauseBeesDuringMove bool            `yaml:"pause_bees_during_move"`
 	SkipExtensions      []string        `yaml:"skip_extensions"`
 

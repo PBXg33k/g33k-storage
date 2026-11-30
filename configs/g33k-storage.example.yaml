@@ -235,6 +235,7 @@ mover:
     3: 180    # Tier 3 (iSCSI HDD) -> Tier 4 (JuiceFS S3) after >=180d idle
   max_bytes_per_run: 500GiB
   verify_blake3: true
+  verify_blake3_remote: false # Skip redundant full-file WAN S3 re-download after authenticated JuiceFS upload
   pause_bees_during_move: true
   skip_extensions:
     - .part
