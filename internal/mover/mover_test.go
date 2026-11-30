@@ -1119,3 +1119,58 @@ func TestJuiceFSDestinationSkipsWANReadbackWhileRecordingBlake3(t *testing.T) {
 	}
 }
 
+func TestZeroByteFilesIgnoredBySpaceDemotion(t *testing.T) {
+	root := t.TempDir()
+	t0 := filepath.Join(root, "nvme-hot")
+	t1 := filepath.Join(root, "sata-ssd")
+	for _, d := range []string{t0, t1} {
+		if err := os.MkdirAll(filepath.Join(d, "storage/media"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	realFile := filepath.Join(t0, "storage/media/episode.mkv")
+	emptyFile := filepath.Join(t0, "storage/media/marker.lock")
+	if err := os.WriteFile(realFile, make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(emptyFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(realFile, old, old)
+	_ = os.Chtimes(emptyFile, old, old)
+
+	reqFalse := false
+	cfg := &config.Config{
+		DatabasePath: filepath.Join(root, "state.db"),
+		LockPath:     filepath.Join(root, "mover.lock"),
+		Tiers: []config.TierConfig{
+			{ID: "nvme-hot", Rank: 0, MountPoint: t0, StorageRoot: filepath.Join(t0, "storage"), FSType: "btrfs", RequireMountPoint: &reqFalse, HighWatermarkPct: 80, LowWatermarkPct: 50},
+			{ID: "sata-ssd", Rank: 1, MountPoint: t1, StorageRoot: filepath.Join(t1, "storage"), FSType: "btrfs", RequireMountPoint: &reqFalse, HighWatermarkPct: 95, LowWatermarkPct: 85},
+		},
+		Mover: config.MoverConfig{
+			MinFileAgeMinutes: 1,
+			MinDemoteIdleDays: map[int]float64{0: 7},
+			MaxBytesPerRun:    "1024B",
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+
+	inspector := func(mp, fsType string) (btrfs.Usage, error) {
+		if mp == t0 {
+			return btrfs.Usage{TotalBytes: 10000, UsedBytes: 9000, FreeBytes: 1000}, nil
+		}
+		return btrfs.Usage{TotalBytes: 100000, UsedBytes: 1000, FreeBytes: 99000}, nil
+	}
+
+	plan, err := planner.BuildPlanWithOptions(cfg, nil, planner.Options{InspectMount: inspector})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Moves) != 1 || plan.Moves[0].Group.RelPaths[0] != "media/episode.mkv" {
+		t.Fatalf("expected only non-empty episode.mkv planned for space demotion, got %+v", plan.Moves)
+	}
+}

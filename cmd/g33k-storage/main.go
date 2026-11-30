@@ -141,16 +141,25 @@ func runMatchRule(args []string) {
 		MinRank int    `json:"min_tier_rank"`
 		MaxRank int    `json:"max_tier_rank"`
 		Rule    string `json:"rule"`
+		// Writable tiers inside the rank range that the mover will not place a file of this size on.
+		TooSmallFor []string `json:"too_small_for,omitempty"`
 	}
 	results := make([]matchResult, 0, fs.NArg())
 	for _, p := range fs.Args() {
 		lo, hi, rule := cfg.AllowedRankRange(p, int64(sz))
+		var tooSmallFor []string
+		for _, t := range cfg.Tiers {
+			if !t.ReadOnly && t.Rank >= lo && t.Rank <= hi && !t.AcceptsFileSize(int64(sz)) {
+				tooSmallFor = append(tooSmallFor, t.ID)
+			}
+		}
 		results = append(results, matchResult{
-			Path:    p,
-			Size:    sz,
-			MinRank: lo,
-			MaxRank: hi,
-			Rule:    rule,
+			Path:        p,
+			Size:        sz,
+			MinRank:     lo,
+			MaxRank:     hi,
+			Rule:        rule,
+			TooSmallFor: tooSmallFor,
 		})
 	}
 	if *asJSON {
@@ -160,9 +169,13 @@ func runMatchRule(args []string) {
 		return
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "PATH\tSIZE\tRANK RANGE\tMATCHED RULE")
+	fmt.Fprintln(tw, "PATH\tSIZE\tRANK RANGE\tMATCHED RULE\tTOO SMALL FOR")
 	for _, r := range results {
-		fmt.Fprintf(tw, "%s\t%s\t%d..%d\t%s\n", r.Path, humanize.IBytes(r.Size), r.MinRank, r.MaxRank, r.Rule)
+		tooSmall := "-"
+		if len(r.TooSmallFor) > 0 {
+			tooSmall = strings.Join(r.TooSmallFor, ",")
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%d..%d\t%s\t%s\n", r.Path, humanize.IBytes(r.Size), r.MinRank, r.MaxRank, r.Rule, tooSmall)
 	}
 	_ = tw.Flush()
 }
@@ -181,16 +194,23 @@ func runStatus(args []string) {
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "TIER\tRANK\tMFS\tUSED / TOTAL\tUSE%\tWATERMARKS\tUNALLOCATED\tSLACK\tSTATUS")
+	fmt.Fprintln(tw, "TIER\tRANK\tMFS\tUSED / TOTAL\tUSE%\tWATERMARKS\tMIN FILE\tUNALLOCATED\tSLACK\tSTATUS")
 	for _, t := range cfg.Tiers {
 		mode := t.MergerFSMode
+		minFile := "-"
+		if t.MinFileSizeParsed > 0 {
+			minFile = humanize.IBytes(uint64(t.MinFileSizeParsed))
+			if t.RecallSmallFiles {
+				minFile += " (recall)"
+			}
+		}
 		u, err := btrfs.InspectTierMount(t.MountPoint, t.FSType, t.RequiresMountPoint())
 		if err != nil {
 			label := "MISSING"
 			if errors.Is(err, btrfs.ErrNotMountPoint) {
 				label = "UNMOUNTED"
 			}
-			fmt.Fprintf(tw, "%s\t%d\t%s\t-\t-\t-\t-\t-\t%s (%v)\n", t.ID, t.Rank, mode, label, err)
+			fmt.Fprintf(tw, "%s\t%d\t%s\t-\t-\t-\t%s\t-\t-\t%s (%v)\n", t.ID, t.Rank, mode, minFile, label, err)
 			continue
 		}
 		unalloc := "-"
@@ -219,10 +239,10 @@ func runStatus(args []string) {
 				status = "ABOVE_HIGH_WM"
 			}
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%s / %s\t%.1f%%\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s / %s\t%.1f%%\t%s\t%s\t%s\t%s\t%s\n",
 			t.ID, t.Rank, mode,
 			humanize.IBytes(u.UsedBytes), humanize.IBytes(u.TotalBytes),
-			u.UsedPct(), wm, unalloc, slack, status,
+			u.UsedPct(), wm, minFile, unalloc, slack, status,
 		)
 	}
 	_ = tw.Flush()
@@ -315,6 +335,13 @@ func runPlan(args []string) {
 		fmt.Printf("... (%d additional moves omitted; pass --limit 0 or --json to inspect all)\n", len(plan.Moves)-shown)
 	}
 
+	if lines := minFileSizeLines(plan); len(lines) > 0 {
+		fmt.Println("\nMinimum file size:")
+		for _, l := range lines {
+			fmt.Println("  - " + l)
+		}
+	}
+
 	if len(plan.Shadows) > 0 {
 		fmt.Printf("\nWarning: %d shadowed path(s) exist on multiple tiers simultaneously:\n", len(plan.Shadows))
 		maxS := len(plan.Shadows)
@@ -325,6 +352,26 @@ func runPlan(args []string) {
 			fmt.Printf("  - %s (%s) on [%s]\n", s.RelPath, humanize.IBytes(uint64(s.Size)), strings.Join(s.Tiers, ", "))
 		}
 	}
+}
+
+// minFileSizeLines summarises, one line per tier, which files min_file_size kept off that tier in this plan.
+func minFileSizeLines(plan *planner.Plan) []string {
+	var lines []string
+	for _, s := range plan.Tiers {
+		m := s.MinFileSize
+		if m == nil {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf(
+			"tier %s min_file_size=%s: held back %d file(s) (%s), rerouted %d (%s); already on tier below minimum %d (%s), of which recalling %d (%s)",
+			s.Tier.ID, humanize.IBytes(uint64(s.Tier.MinFileSizeParsed)),
+			m.HeldFiles, humanize.IBytes(m.HeldBytes),
+			m.ReroutedFiles, humanize.IBytes(m.ReroutedBytes),
+			m.ExistingFiles, humanize.IBytes(m.ExistingBytes),
+			m.RecallFiles, humanize.IBytes(m.RecallBytes),
+		))
+	}
+	return lines
 }
 
 func runMover(args []string) {
@@ -390,6 +437,9 @@ func runMover(args []string) {
 	if len(plan.DegradedTiers) > 0 {
 		log.Printf("WARNING: degraded read-only tier(s) detected [%s] — routing waterfall around degraded tier(s)",
 			strings.Join(plan.DegradedTiers, ", "))
+	}
+	for _, l := range minFileSizeLines(plan) {
+		log.Print(l)
 	}
 	sum, err := mover.Execute(ctx, cfg, st, plan, *dryRun)
 	if err != nil {
@@ -725,6 +775,7 @@ type targetFilterFlags struct {
 	includeTiers stringSliceFlag
 	excludeTiers stringSliceFlag
 	targetTiers  stringSliceFlag
+	recallTiers  stringSliceFlag
 }
 
 func registerTargetFilterFlags(fs *flag.FlagSet) *targetFilterFlags {
@@ -733,10 +784,14 @@ func registerTargetFilterFlags(fs *flag.FlagSet) *targetFilterFlags {
 	fs.Var(&f.includeTiers, "include-tiers", "Comma-separated tier IDs or ranks to include in run (repeatable)")
 	fs.Var(&f.excludeTiers, "exclude-tiers", "Comma-separated tier IDs or ranks to exclude from run (repeatable)")
 	fs.Var(&f.targetTiers, "target-tiers", "Comma-separated destination tier IDs or ranks allowed to receive moves (repeatable)")
+	fs.Var(&f.recallTiers, "recall-small-files", "Comma-separated tier IDs or ranks to enable recall_small_files on for this invocation (repeatable)")
 	return f
 }
 
 func (f *targetFilterFlags) parse(cfg *config.Config) (planner.TargetFilter, error) {
+	if err := planner.EnableRecall(cfg, f.recallTiers); err != nil {
+		return planner.TargetFilter{}, err
+	}
 	return planner.ParseTargetFilter(cfg, *f.maxTier, f.includeTiers, f.excludeTiers, f.targetTiers)
 }
 

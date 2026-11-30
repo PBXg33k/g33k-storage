@@ -26,7 +26,7 @@ Unified, multi-tier, deduplicated storage architecture combining **MergerFS 2.40
 | **1** | `sata-ssd` | `/mnt/sata-ssd` | Internal SATA SSD Btrfs | `RW` *(Required)* | Warm media, promoted series episodes, small random-I/O libraries (`ebooks/`, `<64 MiB` sidecars/artwork). |
 | **2** | `usb-ssd` | `/mnt/usb-ssd` | External USB 3.2 SSD Btrfs | `RW` *(Optional)* | Secondary flash capacity tier; `.beeshome` hash table stored on NVMe NOCOW subvolume. |
 | **3** | `nas-iscsi` | `/mnt/nas-iscsi` | iSCSI / SAS Rotational HDD Btrfs | `RW` *(Optional)* | Bulk local cold storage for aged large files (`beesd` disabled on spinning rust). |
-| **4** | `s3-archive` | `/mnt/juicefs/s3-archive` | Encrypted JuiceFS (S3 + Postgres) | `NC` *(Optional)* | Deep cloud archive; apps read/rename/delete transparently while new files only arrive via sequential `g33k-storage run` demotions. |
+| **4** | `s3-archive` | `/mnt/juicefs/s3-archive` | Encrypted JuiceFS (S3 + Postgres) | `NC` *(Optional)* | Deep cloud archive; apps read/rename/delete transparently while new files only arrive via sequential `g33k-storage run` demotions. `min_file_size: 4MiB` keeps files smaller than one S3 block off it. |
 | **4** | `s3-legacy-ro` | `/mnt/juicefs/s3-legacy` | Legacy JuiceFS S3 Bucket | `RO` *(Optional)* | Zero-egress read-only union of pre-existing cloud archives without WAN re-upload. |
 
 ---

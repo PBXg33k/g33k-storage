@@ -53,6 +53,43 @@ CGO_ENABLED=0 go test -v ./...
 
 ---
 
+## Minimum File Size per Tier
+
+Files smaller than an object store's block size each become one small object, which makes uploads slow and deletes expensive. Set `min_file_size` on a tier to keep the mover from placing them there:
+
+```yaml
+tiers:
+  - id: s3-archive
+    min_file_size: 4MiB   # exactly 4 MiB is allowed; unset or 0 = no limit
+```
+
+- **Units:** `4MiB` is 4,194,304 bytes; `4MB` and `4M` are 4,000,000 (`validate` warns).
+- **Applies to every mover destination:** policy moves, demotions, promotions and the emergency `min_free_bytes` age bypass. A refused file goes to the next allowed tier that takes it, or stays put. Other files are unaffected.
+- **Rules still apply:** the minimum never widens a rule's rank range. `validate` warns when a rule's range contains no tier that accepts small files.
+- **Files already on the tier** are left alone by default. Heat promotion and policy rules still apply to them, but once moved off they cannot return. See [recall](#recalling-small-files) to move them off.
+- **Hardlinks** count once, by inode size.
+- **Mover only:** MergerFS file creation (`mergerfs_mode: RW`, `moveonenospc`) and manual copies are not checked.
+- **Space:** refused files stay on faster tiers. If a faster tier holds mostly small files, the mover may be unable to bring it below its watermark.
+- **Visibility:** `plan` and `run` print one summary line per tier with files held back, rerouted, already present and recalled (`plan --json`: `min_file_size_stats`). Held and rerouted cover only files considered in that pass, so they are not a full inventory. `status` shows the configured minimum; `match-rule --size` shows which tiers a size is too small for.
+- **Upgrading:** older binaries reject the unknown key, so install the new binary before the new config, and remove the key before rolling back.
+
+### Recalling Small Files
+
+`recall_small_files: true` on any writable tier with a `min_file_size` makes the mover promote files that are already there but too small, to the nearest faster tier that the rules allow, that accepts the size and that has room. Enable it permanently in the config, or for one run:
+
+```bash
+sudo g33k-storage plan --recall-small-files s3-archive   # preview
+sudo g33k-storage run --recall-small-files s3-archive --max-bytes 10GiB
+```
+
+- Runs last and smallest file first, after demotions have made room. Destination watermarks and `min_free_bytes` always hold, so nothing is recalled to a full tier.
+- Limited by `mover.max_recall_files_per_run` (default 20000). Up to 10% of `max_bytes_per_run` is reserved for recalls, so a demotion backlog cannot starve them; the total still never exceeds `max_bytes_per_run`.
+- Skips empty files, files modified within `min_file_age_minutes`, shadowed paths, files with hardlinks outside the tier's `storage_root`, and degraded or read-only tiers.
+- Every recalled file is read back from the tier. On JuiceFS the objects are deleted only after the volume's trash retention expires.
+- It removes one object per small file. A large file still uses one object per block, so on a volume that also stores large files most objects remain; only a larger block size (fixed when the volume is formatted) reduces those.
+
+---
+
 ## CLI Reference
 
 ```bash

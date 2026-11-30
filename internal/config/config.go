@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -67,11 +68,21 @@ type TierConfig struct {
 	HighWatermarkPct  float64           `yaml:"high_watermark_pct"`
 	LowWatermarkPct   float64           `yaml:"low_watermark_pct"`
 	MinFreeBytes      string            `yaml:"min_free_bytes"`
+	MinFileSize       string            `yaml:"min_file_size,omitempty"`
+	RecallSmallFiles  bool              `yaml:"recall_small_files,omitempty"`
 	BeesUnit          string            `yaml:"bees_unit,omitempty"`
 	MinUnallocatedPct float64           `yaml:"min_unallocated_pct,omitempty"`
 	PrestageMappings  []PrestageMapping `yaml:"prestage_mappings,omitempty"`
 
 	MinFreeBytesParsed uint64 `yaml:"-"`
+	MinFileSizeParsed  int64  `yaml:"-"`
+}
+
+// AcceptsFileSize reports whether a file of this size meets the tier's min_file_size (a file exactly at the
+// minimum is accepted). It only governs choosing a tier as a move destination: it is deliberately not part of
+// AllowedRankRange, so small files already on the tier stay unless recall_small_files is set.
+func (t TierConfig) AcceptsFileSize(size int64) bool {
+	return size >= t.MinFileSizeParsed
 }
 
 // RequiresMountPoint reports whether this tier must be an active kernel mountpoint
@@ -125,6 +136,8 @@ type MoverConfig struct {
 	VerifyBlake3Remote  bool            `yaml:"verify_blake3_remote,omitempty"`
 	PauseBeesDuringMove bool            `yaml:"pause_bees_during_move"`
 	SkipExtensions      []string        `yaml:"skip_extensions"`
+	// MaxRecallFilesPerRun caps recall_small_files moves per run across all tiers.
+	MaxRecallFilesPerRun int `yaml:"max_recall_files_per_run,omitempty"`
 
 	MaxBytesPerRunParsed uint64 `yaml:"-"`
 }
@@ -257,6 +270,24 @@ func (c *Config) NormalizeAndValidate() error {
 			}
 			t.MinFreeBytesParsed = v
 		}
+		if t.MinFileSize != "" {
+			v, err := humanize.ParseBytes(t.MinFileSize)
+			if err != nil {
+				return fmt.Errorf("tier %s invalid min_file_size %q: %w", t.ID, t.MinFileSize, err)
+			}
+			if v > math.MaxInt64 {
+				return fmt.Errorf("tier %s invalid min_file_size %q: too large", t.ID, t.MinFileSize)
+			}
+			t.MinFileSizeParsed = int64(v)
+		}
+		if t.RecallSmallFiles {
+			if t.MinFileSizeParsed == 0 {
+				return fmt.Errorf("tier %s recall_small_files requires min_file_size", t.ID)
+			}
+			if t.ReadOnly {
+				return fmt.Errorf("tier %s is read_only, so recall_small_files cannot remove files from it", t.ID)
+			}
+		}
 		if t.FSType == "btrfs" && t.MinUnallocatedPct <= 0 {
 			t.MinUnallocatedPct = 5.0
 		}
@@ -353,6 +384,12 @@ func (c *Config) NormalizeAndValidate() error {
 			return fmt.Errorf("invalid mover.max_bytes_per_run %q: %w", c.Mover.MaxBytesPerRun, err)
 		}
 		c.Mover.MaxBytesPerRunParsed = v
+	}
+	if c.Mover.MaxRecallFilesPerRun < 0 {
+		return fmt.Errorf("invalid mover.max_recall_files_per_run %d (must be >= 0)", c.Mover.MaxRecallFilesPerRun)
+	}
+	if c.Mover.MaxRecallFilesPerRun == 0 {
+		c.Mover.MaxRecallFilesPerRun = 20000
 	}
 	for i, ext := range c.Mover.SkipExtensions {
 		c.Mover.SkipExtensions[i] = strings.ToLower(ext)
@@ -536,6 +573,72 @@ func (c *Config) Warnings() []string {
 				t.ID, c.MergerFS.MinFreeSpace,
 			))
 		}
+		if t.MinFileSizeParsed > 0 {
+			if t.ReadOnly {
+				warns = append(warns, fmt.Sprintf("tier %q has min_file_size but is read_only: it never receives files, so the setting has no effect", t.ID))
+			}
+			if t.RecallSmallFiles && !c.hasFasterTierForSmallFiles(t) {
+				warns = append(warns, fmt.Sprintf("tier %q recall_small_files has no effect: no faster writable tier accepts smaller files", t.ID))
+			}
+			if usesDecimalUnit(t.MinFileSize) {
+				warns = append(warns, fmt.Sprintf(
+					"tier %q min_file_size %q is a decimal unit (%d bytes): use KiB/MiB/GiB to match a power-of-two block size",
+					t.ID, t.MinFileSize, t.MinFileSizeParsed,
+				))
+			}
+		}
 	}
+
+	maxRank := 0
+	for _, t := range c.Tiers {
+		if !t.ReadOnly && t.Rank > maxRank {
+			maxRank = t.Rank
+		}
+	}
+	warnGap := func(what string, lo, hi int) {
+		if hi > maxRank {
+			hi = maxRank
+		}
+		if floor := c.smallestAcceptedSize(lo, hi); floor > 0 {
+			warns = append(warns, fmt.Sprintf(
+				"%s (ranks %d..%d): every writable tier in range sets min_file_size, so files under %d bytes have no tier that accepts them and stay where they are",
+				what, lo, hi, floor,
+			))
+		}
+	}
+	for _, r := range c.Rules {
+		warnGap(fmt.Sprintf("rule %q", r.Name), r.MinTierRank, r.MaxTierRank)
+	}
+	warnGap("default placement", 0, maxRank)
 	return warns
+}
+
+func (c *Config) hasFasterTierForSmallFiles(from TierConfig) bool {
+	for _, t := range c.Tiers {
+		if !t.ReadOnly && t.Rank < from.Rank && t.MinFileSizeParsed < from.MinFileSizeParsed {
+			return true
+		}
+	}
+	return false
+}
+
+// smallestAcceptedSize returns the lowest min_file_size among writable tiers with rank in [lo, hi]
+// (0 when any of them is unlimited, or when there are none).
+func (c *Config) smallestAcceptedSize(lo, hi int) int64 {
+	floor := int64(-1)
+	for _, t := range c.Tiers {
+		if t.ReadOnly || t.Rank < lo || t.Rank > hi {
+			continue
+		}
+		if floor < 0 || t.MinFileSizeParsed < floor {
+			floor = t.MinFileSizeParsed
+		}
+	}
+	return max(floor, 0)
+}
+
+// usesDecimalUnit reports whether a size string uses a power-of-1000 unit (4MB, 4M) rather than 4MiB or plain bytes.
+func usesDecimalUnit(s string) bool {
+	unit := strings.ToLower(strings.TrimLeft(strings.TrimSpace(s), "0123456789., "))
+	return unit != "" && unit != "b" && !strings.Contains(unit, "i")
 }

@@ -25,6 +25,7 @@ const (
 	ActionPromote    ActionKind = "promote"
 	ActionPolicyMove ActionKind = "policy-align"
 	ActionDemote     ActionKind = "demote"
+	ActionRecall     ActionKind = "recall"
 )
 
 type InodeGroup struct {
@@ -75,6 +76,21 @@ type TierSnapshot struct {
 	DegradedReadOnly bool              `json:"degraded_read_only"`
 	FilteredOut      bool              `json:"filtered_out,omitempty"`
 	TargetExcluded   bool              `json:"target_excluded,omitempty"`
+	MinFileSize      *MinFileSizeStats `json:"min_file_size_stats,omitempty"` // nil when the tier has no min_file_size
+}
+
+// MinFileSizeStats counts files (hardlink groups count once) affected by a tier's min_file_size.
+// Held and Rerouted only cover files this pass actually tried to place on the tier, where the tier
+// had room and only min_file_size ruled it out.
+type MinFileSizeStats struct {
+	HeldFiles     int    `json:"held_files"` // no other allowed tier took the file: stays where it is
+	HeldBytes     uint64 `json:"held_bytes"`
+	ReroutedFiles int    `json:"rerouted_files"` // placed on another allowed tier instead
+	ReroutedBytes uint64 `json:"rerouted_bytes"`
+	ExistingFiles int    `json:"existing_files"` // already on the tier and below the minimum
+	ExistingBytes uint64 `json:"existing_bytes"`
+	RecallFiles   int    `json:"recall_files"` // of those, planned to leave in this pass because of recall_small_files
+	RecallBytes   uint64 `json:"recall_bytes"`
 }
 
 type Plan struct {
@@ -275,6 +291,20 @@ func resolveTierSpecs(cfg *config.Config, flagName string, specs []string) ([]st
 	return out, nil
 }
 
+// EnableRecall turns on recall_small_files for the given tier IDs or ranks and revalidates cfg.
+func EnableRecall(cfg *config.Config, specs []string) error {
+	ids, err := resolveTierSpecs(cfg, "--recall-small-files", specs)
+	if err != nil {
+		return err
+	}
+	for i := range cfg.Tiers {
+		if containsStr(ids, cfg.Tiers[i].ID) {
+			cfg.Tiers[i].RecallSmallFiles = true
+		}
+	}
+	return cfg.NormalizeAndValidate()
+}
+
 func formatConfiguredTiers(cfg *config.Config) string {
 	parts := make([]string, 0, len(cfg.Tiers))
 	for _, t := range cfg.Tiers {
@@ -375,6 +405,15 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 
 			groups, fileCount := scanTierRoot(cfg, t, fileHeat, dirHeat, skipExt, nowUnix)
 			snap.FileCount = fileCount
+			if t.MinFileSizeParsed > 0 {
+				snap.MinFileSize = &MinFileSizeStats{}
+				for _, g := range groups {
+					if !t.AcceptsFileSize(g.Size) {
+						snap.MinFileSize.ExistingFiles++
+						snap.MinFileSize.ExistingBytes += uint64(g.Size)
+					}
+				}
+			}
 			snapshots[i] = snap
 			tierGroups[i] = groups
 		}(idx, tier)
@@ -442,31 +481,45 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 		return newPct <= ds.Tier.HighWatermarkPct
 	}
 
-	findWritableDestAtRank := func(targetRank int, bytes uint64) (int, bool) {
+	// findWritableDestAtRank also returns tiers at that rank that had room but whose min_file_size excludes the file.
+	findWritableDestAtRank := func(targetRank int, size int64) (dstIdx int, ok bool, tooSmallFor []int) {
 		for i, t := range cfg.Tiers {
-			if t.Rank == targetRank && !t.ReadOnly && canAccept(i, bytes) {
-				return i, true
+			if t.Rank != targetRank || t.ReadOnly || !canAccept(i, uint64(size)) {
+				continue
 			}
+			if !t.AcceptsFileSize(size) {
+				tooSmallFor = append(tooSmallFor, i)
+				continue
+			}
+			return i, true, tooSmallFor
 		}
-		return -1, false
+		return -1, false, tooSmallFor
 	}
 
-	commitMove := func(kind ActionKind, reason string, srcIdx, dstIdx int, g *InodeGroup) bool {
-		sz := uint64(g.Size)
-		if maxRunBytes > 0 && totalPlanned+sz > maxRunBytes {
+	// movable is false for groups already planned in this pass or currently shadowed across tiers
+	// (avoid clobbering until deduplicated).
+	groupKey := func(g *InodeGroup) string { return fmt.Sprintf("%s:%d", g.TierID, g.Ino) }
+	movable := func(g *InodeGroup) bool {
+		if plannedGroup[groupKey(g)] {
 			return false
 		}
-		key := fmt.Sprintf("%s:%d", g.TierID, g.Ino)
-		if plannedGroup[key] {
-			return false
-		}
-		// Skip moving if any path is currently shadowed across tiers (avoid clobbering until deduplicated)
 		for _, rp := range g.RelPaths {
 			if shadowSet[rp] {
 				return false
 			}
 		}
-		plannedGroup[key] = true
+		return true
+	}
+
+	commitMove := func(kind ActionKind, reason string, srcIdx, dstIdx int, g *InodeGroup) bool {
+		sz := uint64(g.Size)
+		if maxRunBytes > 0 && (totalPlanned+sz > maxRunBytes || (sz == 0 && totalPlanned >= maxRunBytes)) {
+			return false
+		}
+		if !movable(g) {
+			return false
+		}
+		plannedGroup[groupKey(g)] = true
 		rescueRO := snapshots[srcIdx].DegradedReadOnly || snapshots[srcIdx].Tier.ReadOnly
 		if !rescueRO {
 			if snapshots[srcIdx].ProjectedUsed >= sz {
@@ -488,8 +541,73 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 		return true
 	}
 
+	// placeInRanks is the only way a pass picks a destination: it scans ranks from..to in steps of step
+	// (+1 slower, -1 faster; an empty range moves nothing) and
+	// commits the move to the first tier that has room and accepts the file size. A tier whose min_file_size
+	// excludes the file is passed over, so the scan continues with the remaining allowed ranks.
+	// heldFor remembers which tiers held a group back, so a group evaluated by several passes counts once and
+	// stops counting as held if a later pass does move it.
+	heldFor := make(map[*InodeGroup][]int)
+	placeInRanks := func(kind ActionKind, srcIdx int, g *InodeGroup, from, to, step int, reason func() string) bool {
+		var tooSmallFor []int
+		for r := from; (to-r)*step >= 0; r += step {
+			dstIdx, ok, small := findWritableDestAtRank(r, g.Size)
+			tooSmallFor = append(tooSmallFor, small...)
+			if ok {
+				if !commitMove(kind, reason(), srcIdx, dstIdx, g) {
+					return false
+				}
+				delete(heldFor, g)
+				for _, i := range tooSmallFor {
+					snapshots[i].MinFileSize.ReroutedFiles++
+					snapshots[i].MinFileSize.ReroutedBytes += uint64(g.Size)
+				}
+				return true
+			}
+		}
+		if len(tooSmallFor) > 0 && movable(g) {
+			heldFor[g] = tooSmallFor
+		}
+		return false
+	}
+
 	isRecentlyModified := func(g *InodeGroup) bool {
 		return (nowUnix - g.MtimeSec) < minAgeSec
+	}
+
+	// recall_small_files candidates, smallest first (most objects removed per byte moved). Up to 10% of
+	// max_bytes_per_run is set aside for them so a large demotion backlog cannot starve recalls forever.
+	type recallCandidate struct {
+		srcIdx int
+		g      *InodeGroup
+	}
+	var recalls []recallCandidate
+	for srcIdx, groups := range tierGroups {
+		t := cfg.Tiers[srcIdx]
+		if !t.RecallSmallFiles || t.ReadOnly || snapshots[srcIdx].DegradedReadOnly {
+			continue
+		}
+		for _, g := range groups {
+			// Empty files hold no data blocks, and unlinking a file with links outside StorageRoot frees nothing.
+			if g.Size > 0 && !t.AcceptsFileSize(g.Size) && !isRecentlyModified(g) &&
+				uint64(len(g.RelPaths)) >= g.Nlink && movable(g) {
+				recalls = append(recalls, recallCandidate{srcIdx, g})
+			}
+		}
+	}
+	sort.Slice(recalls, func(i, j int) bool {
+		if recalls[i].g.Size != recalls[j].g.Size {
+			return recalls[i].g.Size < recalls[j].g.Size
+		}
+		return recalls[i].g.RelPaths[0] < recalls[j].g.RelPaths[0]
+	})
+	fullRunBytes := maxRunBytes
+	if maxRunBytes > 0 {
+		var reserve uint64
+		for _, rc := range recalls[:min(len(recalls), cfg.Mover.MaxRecallFilesPerRun)] {
+			reserve += uint64(rc.g.Size)
+		}
+		maxRunBytes -= min(reserve, maxRunBytes/10)
 	}
 
 	// Pass 1: Policy Alignment (skip degraded/RO source tiers since source unlink would fail with EROFS)
@@ -504,20 +622,14 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 			}
 			if srcTier.Rank > g.MaxRank {
 				// Needs upward policy move into [g.MinRank .. g.MaxRank]
-				for r := g.MaxRank; r >= g.MinRank; r-- {
-					if dstIdx, ok := findWritableDestAtRank(r, uint64(g.Size)); ok {
-						commitMove(ActionPolicyMove, fmt.Sprintf("rule %q caps max_tier_rank=%d", g.MatchedRule, g.MaxRank), srcIdx, dstIdx, g)
-						break
-					}
-				}
+				placeInRanks(ActionPolicyMove, srcIdx, g, g.MaxRank, g.MinRank, -1, func() string {
+					return fmt.Sprintf("rule %q caps max_tier_rank=%d", g.MatchedRule, g.MaxRank)
+				})
 			} else if srcTier.Rank < g.MinRank {
 				// Needs downward policy move into [g.MinRank .. g.MaxRank]
-				for r := g.MinRank; r <= g.MaxRank; r++ {
-					if dstIdx, ok := findWritableDestAtRank(r, uint64(g.Size)); ok {
-						commitMove(ActionPolicyMove, fmt.Sprintf("rule %q sets min_tier_rank=%d", g.MatchedRule, g.MinRank), srcIdx, dstIdx, g)
-						break
-					}
-				}
+				placeInRanks(ActionPolicyMove, srcIdx, g, g.MinRank, g.MaxRank, 1, func() string {
+					return fmt.Sprintf("rule %q sets min_tier_rank=%d", g.MatchedRule, g.MinRank)
+				})
 			}
 		}
 	}
@@ -566,7 +678,7 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 		var normalCandidates []*InodeGroup
 		var emergencyCandidates []*InodeGroup
 		for _, g := range tierGroups[srcIdx] {
-			if isRecentlyModified(g) {
+			if g.Size <= 0 || isRecentlyModified(g) {
 				continue
 			}
 			// Never demote beyond rule MaxRank or if external hardlinks outside StorageRoot exist
@@ -595,13 +707,9 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 			if reachedLowTarget() {
 				break
 			}
-			for dstRank := snap.Tier.Rank + 1; dstRank <= g.MaxRank; dstRank++ {
-				if dstIdx, ok := findWritableDestAtRank(dstRank, uint64(g.Size)); ok {
-					reason := fmt.Sprintf("tier %s above watermark; idle %.1fd, heat %.2f", snap.Tier.ID, g.IdleDays, g.HeatScore)
-					commitMove(ActionDemote, reason, srcIdx, dstIdx, g)
-					break
-				}
-			}
+			placeInRanks(ActionDemote, srcIdx, g, snap.Tier.Rank+1, g.MaxRank, 1, func() string {
+				return fmt.Sprintf("tier %s above watermark; idle %.1fd, heat %.2f", snap.Tier.ID, g.IdleDays, g.HeatScore)
+			})
 		}
 
 		// Emergency min_free_bytes age bypass: if free space is STILL below min_free_bytes after exhausting
@@ -614,13 +722,9 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 				if !belowMinFree() {
 					break
 				}
-				for dstRank := snap.Tier.Rank + 1; dstRank <= g.MaxRank; dstRank++ {
-					if dstIdx, ok := findWritableDestAtRank(dstRank, uint64(g.Size)); ok {
-						reason := fmt.Sprintf("tier %s below min_free_bytes (age bypass); idle %.1fd, heat %.2f", snap.Tier.ID, g.IdleDays, g.HeatScore)
-						commitMove(ActionDemote, reason, srcIdx, dstIdx, g)
-						break
-					}
-				}
+				placeInRanks(ActionDemote, srcIdx, g, snap.Tier.Rank+1, g.MaxRank, 1, func() string {
+					return fmt.Sprintf("tier %s below min_free_bytes (age bypass); idle %.1fd, heat %.2f", snap.Tier.ID, g.IdleDays, g.HeatScore)
+				})
 			}
 		}
 	}
@@ -680,11 +784,33 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 	}
 	sort.Slice(promos, func(i, j int) bool { return promos[i].score > promos[j].score })
 	for _, p := range promos {
-		for r := p.target; r < cfg.Tiers[p.srcIdx].Rank; r++ {
-			if dstIdx, ok := findWritableDestAtRank(r, uint64(p.g.Size)); ok {
-				commitMove(ActionPromote, p.reason, p.srcIdx, dstIdx, p.g)
-				break
-			}
+		placeInRanks(ActionPromote, p.srcIdx, p.g, p.target, cfg.Tiers[p.srcIdx].Rank-1, 1, func() string { return p.reason })
+	}
+
+	// Pass 4: Recall files below their tier's min_file_size (recall_small_files) to the nearest faster tier that
+	// accepts them. Last, so demotions have already made room and everything else has priority. No loop is
+	// possible: min_file_size keeps the file from being placed back.
+	maxRunBytes = fullRunBytes
+	recalled := 0
+	for _, rc := range recalls {
+		if recalled >= cfg.Mover.MaxRecallFilesPerRun {
+			break
+		}
+		src := &snapshots[rc.srcIdx]
+		from := min(src.Tier.Rank-1, rc.g.MaxRank)
+		if placeInRanks(ActionRecall, rc.srcIdx, rc.g, from, rc.g.MinRank, -1, func() string {
+			return fmt.Sprintf("below tier %s min_file_size %s", src.Tier.ID, src.Tier.MinFileSize)
+		}) {
+			recalled++
+			src.MinFileSize.RecallFiles++
+			src.MinFileSize.RecallBytes += uint64(rc.g.Size)
+		}
+	}
+
+	for g, tiers := range heldFor {
+		for _, i := range tiers {
+			snapshots[i].MinFileSize.HeldFiles++
+			snapshots[i].MinFileSize.HeldBytes += uint64(g.Size)
 		}
 	}
 

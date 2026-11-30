@@ -119,6 +119,14 @@ tiers:
     high_watermark_pct: 95.0
     low_watermark_pct: 90.0
     min_free_bytes: 500GiB
+    # Smallest file the mover may place on this tier (exactly this size is allowed; unset or 0 = no limit).
+    # Match the object store's block size: smaller files become one S3 object each and upload slowly.
+    # Use MiB, not MB (4MB = 4,000,000 bytes). Smaller files go to another allowed tier or stay where they are,
+    # even during the min_free_bytes age bypass. Files already here stay unless recall_small_files is set.
+    min_file_size: 4MiB
+    # true = the mover also promotes files already here but below min_file_size to the nearest faster tier allowed
+    # by the rules with room. Works on any writable tier. Reads every recalled file back from the object store.
+    recall_small_files: false
 
   # Optional legacy read-only JuiceFS archive (`RO` = zero WAN re-upload while unifying historical cloud buckets)
   - id: s3-legacy-ro
@@ -242,6 +250,7 @@ mover:
     2: 90     # Tier 2 (USB SSD) -> Tier 3 (iSCSI HDD) after >=90d idle
     3: 180    # Tier 3 (iSCSI HDD) -> Tier 4 (JuiceFS S3) after >=180d idle
   max_bytes_per_run: 500GiB
+  max_recall_files_per_run: 20000 # Default; caps recall_small_files moves per run across all tiers
   verify_blake3: true
   verify_blake3_remote: false # Skip redundant full-file WAN S3 re-download after authenticated JuiceFS upload
   pause_bees_during_move: true

@@ -155,3 +155,147 @@ rules:
 		}
 	})
 }
+
+func TestMinFileSizeParsingAndWarnings(t *testing.T) {
+	parse := func(t0Extra, t4Extra, rules string) (*config.Config, error) {
+		return config.Parse([]byte(`
+tiers:
+  - id: nvme-hot
+    rank: 0
+    mount_point: /mnt/nvme-hot
+` + t0Extra + `
+  - id: s3-archive
+    rank: 4
+    mount_point: /mnt/s3-archive
+` + t4Extra + "\n" + rules))
+	}
+
+	for _, tc := range []struct {
+		in      string
+		want    int64
+		wantErr bool
+		decimal bool
+	}{
+		{in: "", want: 0},
+		{in: "min_file_size: 0", want: 0},
+		{in: "min_file_size: 4MiB", want: 4 << 20},
+		{in: "min_file_size: 4 MiB", want: 4 << 20},
+		{in: "min_file_size: 4194304", want: 4 << 20},
+		{in: "min_file_size: 512B", want: 512},
+		{in: "min_file_size: 4MB", want: 4000000, decimal: true},
+		{in: "min_file_size: 4M", want: 4000000, decimal: true},
+		{in: "min_file_size: huge", wantErr: true},
+		{in: "min_file_size: -4MiB", wantErr: true},
+		{in: "min_file_size: 4XiB", wantErr: true},
+		{in: "min_file_size: 10EiB", wantErr: true}, // overflows a signed file size
+	} {
+		cfg, err := parse("", "    "+tc.in, "")
+		if tc.wantErr {
+			if err == nil || !strings.Contains(err.Error(), "s3-archive invalid min_file_size") {
+				t.Errorf("%q: expected min_file_size error, got %v", tc.in, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%q: %v", tc.in, err)
+			continue
+		}
+		if err := cfg.NormalizeAndValidate(); err != nil { // run --max-bytes normalizes twice
+			t.Errorf("%q: second normalize: %v", tc.in, err)
+		}
+		if got := cfg.Tiers[1].MinFileSizeParsed; got != tc.want {
+			t.Errorf("%q: parsed %d, want %d", tc.in, got, tc.want)
+		}
+		warns := strings.Join(cfg.Warnings(), "\n")
+		if strings.Contains(warns, "decimal unit") != tc.decimal || (!tc.decimal && warns != "") {
+			t.Errorf("%q: unexpected warnings: %s", tc.in, warns)
+		}
+	}
+
+	t.Run("boundary", func(t *testing.T) {
+		tier := config.TierConfig{MinFileSizeParsed: 100}
+		if tier.AcceptsFileSize(99) || !tier.AcceptsFileSize(100) || !tier.AcceptsFileSize(101) {
+			t.Fatal("a file equal to the minimum must be accepted and a smaller one refused")
+		}
+		if !(config.TierConfig{}).AcceptsFileSize(0) {
+			t.Fatal("unset minimum must accept zero-byte files")
+		}
+	})
+
+	const floor = "    min_file_size: 4MiB"
+	const archiveOnlyRule = `rules:
+  - name: archive-only
+    path_prefixes: [backups/]
+    min_tier_rank: 1
+    max_tier_rank: 9`
+	for _, tc := range []struct {
+		name, t0, t4, rules string
+		want                []string
+	}{
+		{"read-only tier", "", floor + "\n    read_only: true", "", []string{"no effect"}},
+		{"rule with only floored tiers", "", floor, archiveOnlyRule, []string{`rule "archive-only" (ranks 1..4)`}},
+		{"no tier accepts small files", "    min_file_size: 1MiB", floor, "", []string{"default placement (ranks 0..4)", "under 1048576 bytes"}},
+		{"rule range without any tier", "", floor, strings.ReplaceAll(archiveOnlyRule, "9", "2"), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := parse(tc.t0, tc.t4, tc.rules)
+			if err != nil {
+				t.Fatal(err)
+			}
+			warns := cfg.Warnings()
+			if (len(tc.want) == 0) != (len(warns) == 0) {
+				t.Fatalf("warnings = %q, want %q", warns, tc.want)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(strings.Join(warns, "\n"), w) {
+					t.Errorf("warnings %q missing %q", warns, w)
+				}
+			}
+		})
+	}
+
+	t.Run("does not change rank range", func(t *testing.T) {
+		cfg, err := parse("", floor, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lo, hi, _ := cfg.AllowedRankRange("a", 1); lo != 0 || hi != 4 {
+			t.Fatalf("min_file_size must not narrow the rank range (it would recall existing files), got [%d..%d]", lo, hi)
+		}
+	})
+}
+
+func TestRecallSmallFilesValidation(t *testing.T) {
+	parse := func(tier0, tier4, mover string) (*config.Config, error) {
+		return config.Parse([]byte("tiers:\n  - {id: hot, rank: 0, mount_point: /a" + tier0 +
+			"}\n  - {id: cold, rank: 4, mount_point: /b" + tier4 + "}\n" + mover))
+	}
+	for _, tc := range []struct{ tier0, tier4, mover, wantErr, wantWarn string }{
+		{"", ", min_file_size: 4MiB, recall_small_files: true", "", "", ""},
+		{"", ", recall_small_files: true", "", "requires min_file_size", ""},
+		{"", ", min_file_size: 0, recall_small_files: true", "", "requires min_file_size", ""},
+		{"", ", min_file_size: 4MiB, recall_small_files: true, read_only: true", "", "read_only", ""},
+		{"", "", "mover: {max_recall_files_per_run: -1}", "max_recall_files_per_run", ""},
+		{", min_file_size: 4MiB, recall_small_files: true", "", "", "", `tier "hot" recall_small_files has no effect`},
+		{", min_file_size: 4MiB", ", min_file_size: 4MiB, recall_small_files: true", "", "", `tier "cold" recall_small_files has no effect`},
+	} {
+		cfg, err := parse(tc.tier0, tc.tier4, tc.mover)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%+v: got error %v", tc, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%+v: %v", tc, err)
+			continue
+		}
+		if cfg.Mover.MaxRecallFilesPerRun != 20000 {
+			t.Errorf("default cap = %d", cfg.Mover.MaxRecallFilesPerRun)
+		}
+		warns := strings.Join(cfg.Warnings(), "\n")
+		if tc.wantWarn == "" && warns != "" || !strings.Contains(warns, tc.wantWarn) {
+			t.Errorf("%+v: warnings %q", tc, warns)
+		}
+	}
+}
