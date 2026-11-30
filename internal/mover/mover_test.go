@@ -172,12 +172,15 @@ func TestEmergencyMinFreeBytesAgeBypass(t *testing.T) {
 	oneDayAgo := time.Now().Add(-24 * time.Hour)
 	f1 := filepath.Join(tier0, "storage/media/movies/fresh1.mkv")
 	f2 := filepath.Join(tier0, "storage/media/movies/fresh2.mkv")
-	blob := make([]byte, 4096)
-	if err := os.WriteFile(f1, blob, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(f2, blob, 0o644); err != nil {
-		t.Fatal(err)
+	// Sparse 1 GiB files: the planner uses apparent sizes, and unrelated disk activity during the test
+	// must not change the outcome.
+	for _, f := range []string{f1, f2} {
+		if err := os.WriteFile(f, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(f, 1<<30); err != nil {
+			t.Fatal(err)
+		}
 	}
 	_ = os.Chtimes(f1, oneDayAgo, oneDayAgo)
 	_ = os.Chtimes(f2, oneDayAgo, oneDayAgo)
@@ -186,9 +189,9 @@ func TestEmergencyMinFreeBytesAgeBypass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Require just 2048 B more free space than currently available so ONLY 1 of the two 4096 B files needs to bypass age!
+	// Require 512 MiB more free space than available so ONLY 1 of the two 1 GiB files needs to bypass age!
 	actualFree := u0.TotalBytes - u0.UsedBytes
-	minFree := fmt.Sprintf("%dB", actualFree+2048)
+	minFree := fmt.Sprintf("%dB", actualFree+(512<<20))
 
 	cfg := &config.Config{
 		DatabasePath: filepath.Join(root, "state.db"),
