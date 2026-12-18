@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"gopkg.in/yaml.v3"
@@ -80,9 +81,29 @@ type TierConfig struct {
 	BeesUnit          string            `yaml:"bees_unit,omitempty"`
 	MinUnallocatedPct float64           `yaml:"min_unallocated_pct,omitempty"`
 	PrestageMappings  []PrestageMapping `yaml:"prestage_mappings,omitempty"`
+	// ProbeTimeout limits how long a network tier may take to answer a responsiveness probe (default 10s).
+	ProbeTimeout string `yaml:"probe_timeout,omitempty"`
 
-	MinFreeBytesParsed uint64 `yaml:"-"`
-	MinFileSizeParsed  int64  `yaml:"-"`
+	MinFreeBytesParsed uint64        `yaml:"-"`
+	MinFileSizeParsed  int64         `yaml:"-"`
+	probeTimeoutParsed time.Duration `yaml:"-"`
+}
+
+// DefaultProbeTimeout is how long a network tier may take to answer a probe unless probe_timeout says otherwise.
+const DefaultProbeTimeout = 10 * time.Second
+
+// IsNetwork reports whether the tier is a network file system that can hang instead of failing (NFS hard mounts).
+// Such tiers are probed in a child process before use (package tiercheck).
+func (t TierConfig) IsNetwork() bool {
+	return t.FSType == "nfs" || t.FSType == "nfs4"
+}
+
+// ProbeTimeoutParsed returns the tier's probe timeout.
+func (t TierConfig) ProbeTimeoutParsed() time.Duration {
+	if t.probeTimeoutParsed > 0 {
+		return t.probeTimeoutParsed
+	}
+	return DefaultProbeTimeout
 }
 
 // AcceptsFileSize reports whether a file of this size meets the tier's min_file_size (a file exactly at the
@@ -108,7 +129,7 @@ func (t TierConfig) IsOptional() bool {
 	if t.Optional != nil {
 		return *t.Optional
 	}
-	return t.FSType == "juicefs" || t.ReadOnly
+	return t.FSType == "juicefs" || t.IsNetwork() || t.ReadOnly
 }
 
 type PathRule struct {
@@ -315,6 +336,21 @@ func (c *Config) NormalizeAndValidate() error {
 			}
 			if t.ReadOnly {
 				return fmt.Errorf("tier %s is read_only, so recall_small_files cannot remove files from it", t.ID)
+			}
+		}
+		if t.ProbeTimeout != "" {
+			d, err := time.ParseDuration(t.ProbeTimeout)
+			if err != nil || d <= 0 || d > 5*time.Minute {
+				return fmt.Errorf("tier %s invalid probe_timeout %q (a duration between 1s and 5m, e.g. 10s)", t.ID, t.ProbeTimeout)
+			}
+			if !t.IsNetwork() {
+				return fmt.Errorf("tier %s sets probe_timeout, which only applies to network tiers (fs_type nfs)", t.ID)
+			}
+			t.probeTimeoutParsed = d
+		}
+		if t.IsNetwork() {
+			if t.MinUnallocatedPct > 0 || t.BeesUnit != "" {
+				return fmt.Errorf("tier %s (fs_type=%s) cannot use min_unallocated_pct or bees_unit: Btrfs space and bees are managed on the server", t.ID, t.FSType)
 			}
 		}
 		if t.FSType == "btrfs" && t.MinUnallocatedPct <= 0 {
@@ -601,6 +637,20 @@ func (c *Config) Warnings() []string {
 				"tier %q (fs_type=juicefs) has mergerfs_mode=RW: if local tiers drop below min_free_space (%s), live torrents/unpacks will write random chunks directly over WAN to S3",
 				t.ID, c.MergerFS.MinFreeSpace,
 			))
+		}
+		if t.IsNetwork() {
+			if !t.IsOptional() {
+				warns = append(warns, fmt.Sprintf(
+					"tier %q (fs_type=%s) is not optional: if the server stops answering it cannot be dropped from MergerFS, and every access to %s blocks until it is back",
+					t.ID, t.FSType, c.MergedMount,
+				))
+			}
+			if t.MergerFSMode == "RW" {
+				warns = append(warns, fmt.Sprintf(
+					"tier %q (fs_type=%s) has mergerfs_mode=RW: new files may be created on the network share; NC keeps placement to the mover",
+					t.ID, t.FSType,
+				))
+			}
 		}
 		if t.MinFileSizeParsed > 0 {
 			if t.ReadOnly {

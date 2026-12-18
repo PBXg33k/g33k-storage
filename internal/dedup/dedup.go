@@ -17,6 +17,7 @@ import (
 	"github.com/PBXg33k/g33k-storage/internal/btrfs"
 	"github.com/PBXg33k/g33k-storage/internal/config"
 	"github.com/PBXg33k/g33k-storage/internal/store"
+	"github.com/PBXg33k/g33k-storage/internal/tiercheck"
 	"golang.org/x/sys/unix"
 	"lukechampine.com/blake3"
 )
@@ -82,11 +83,9 @@ func RunWithOptions(ctx context.Context, cfg *config.Config, st *store.Store, op
 			log.Printf("[dedup] skipping remote JuiceFS tier %s (pass --include-juicefs to scan S3 tiers)", t.ID)
 			continue
 		}
-		if t.RequiresMountPoint() {
-			if err := btrfs.VerifyMountPoint(t.MountPoint); err != nil {
-				log.Printf("[dedup] skipping unmounted tier %s (%s): %v", t.ID, t.MountPoint, err)
-				continue
-			}
+		if err := tiercheck.Verify(t); err != nil {
+			log.Printf("[dedup] skipping unavailable tier %s (%s): %v", t.ID, t.MountPoint, err)
+			continue
 		}
 		if _, err := os.Stat(t.StorageRoot); err != nil {
 			continue

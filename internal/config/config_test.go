@@ -320,3 +320,56 @@ func TestEventsValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestNetworkTierValidation(t *testing.T) {
+	parse := func(extra string) (*config.Config, error) {
+		return config.Parse([]byte("tiers:\n  - {id: hot, rank: 0, mount_point: /a, fs_type: btrfs}\n" +
+			"  - {id: nas, rank: 3, mount_point: /mnt/nas, fs_type: nfs" + extra + "}\n"))
+	}
+	cfg, err := parse("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nas := cfg.Tiers[1]
+	if !nas.IsNetwork() || !nas.IsOptional() || nas.MinUnallocatedPct != 0 || nas.ProbeTimeoutParsed() != config.DefaultProbeTimeout {
+		t.Fatalf("defaults: network=%v optional=%v unalloc=%v timeout=%s", nas.IsNetwork(), nas.IsOptional(), nas.MinUnallocatedPct, nas.ProbeTimeoutParsed())
+	}
+	if warns := strings.Join(cfg.Warnings(), "\n"); !strings.Contains(warns, `"nas" (fs_type=nfs) has mergerfs_mode=RW`) {
+		t.Fatalf("warnings %q", warns)
+	}
+
+	cfg, err = parse(", probe_timeout: 5s, mergerfs_mode: NC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := cfg.Tiers[1].ProbeTimeoutParsed(); d.Seconds() != 5 {
+		t.Fatalf("probe_timeout %s", d)
+	}
+	if warns := cfg.Warnings(); len(warns) != 0 {
+		t.Fatalf("warnings %q", warns)
+	}
+
+	cfg, err = parse(", optional: false, mergerfs_mode: NC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if warns := strings.Join(cfg.Warnings(), "\n"); !strings.Contains(warns, "is not optional") {
+		t.Fatalf("warnings %q", warns)
+	}
+
+	for extra, want := range map[string]string{
+		", probe_timeout: 0s":          "invalid probe_timeout",
+		", probe_timeout: 10m":         "invalid probe_timeout",
+		", probe_timeout: soon":        "invalid probe_timeout",
+		", min_unallocated_pct: 5":     "cannot use min_unallocated_pct",
+		", bees_unit: beesd@x.service": "cannot use min_unallocated_pct or bees_unit",
+	} {
+		if _, err := parse(extra); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: got %v, want %q", extra, err, want)
+		}
+	}
+	if _, err := config.Parse([]byte("tiers:\n  - {id: hot, rank: 0, mount_point: /a, fs_type: btrfs, probe_timeout: 5s}\n")); err == nil ||
+		!strings.Contains(err.Error(), "only applies to network tiers") {
+		t.Fatalf("probe_timeout on btrfs: %v", err)
+	}
+}
