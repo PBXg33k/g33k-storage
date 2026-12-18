@@ -36,7 +36,8 @@ func Sync(cfg *config.Config, dryRun bool) (*Summary, error) {
 
 	var targets []config.TierConfig
 	for _, t := range cfg.Tiers {
-		if t.ReadOnly || t.FSType == "juicefs" {
+		// Replicas go to local pools only: a network tier can hang the sync.
+		if t.ReadOnly || t.FSType == "juicefs" || t.IsNetwork() {
 			continue
 		}
 		u, err := btrfs.InspectTierMount(t.MountPoint, t.FSType, t.RequiresMountPoint())

@@ -8,6 +8,7 @@ import (
 
 	"github.com/PBXg33k/g33k-storage/internal/btrfs"
 	"github.com/PBXg33k/g33k-storage/internal/config"
+	"github.com/PBXg33k/g33k-storage/internal/tiercheck"
 )
 
 const DefaultTimeout = 10 * time.Second
@@ -37,6 +38,12 @@ type Tier struct {
 type InspectFunc func(t config.TierConfig) (btrfs.Usage, error)
 
 func Inspect(t config.TierConfig) (btrfs.Usage, error) {
+	if t.IsNetwork() {
+		// Probe first: statfs on a hung NFS mount would block this goroutine for good.
+		if err := tiercheck.Verify(t); err != nil {
+			return btrfs.Usage{}, err
+		}
+	}
 	return btrfs.InspectTierMount(t.MountPoint, t.FSType, t.RequiresMountPoint())
 }
 

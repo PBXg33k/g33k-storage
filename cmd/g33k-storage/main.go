@@ -24,13 +24,14 @@ import (
 	"github.com/PBXg33k/g33k-storage/internal/heatd"
 	"github.com/PBXg33k/g33k-storage/internal/planner"
 	"github.com/PBXg33k/g33k-storage/internal/store"
+	"github.com/PBXg33k/g33k-storage/internal/tiercheck"
 	"github.com/PBXg33k/g33k-storage/internal/tierstat"
-	"golang.org/x/sys/unix"
 )
 
 const defaultConfigPath = "/etc/g33k-storage/config.yaml"
 
 func main() {
+	tiercheck.RunChildIfRequested()
 	log.SetFlags(log.LstdFlags)
 	if len(os.Args) < 2 {
 		printUsage()
@@ -92,7 +93,8 @@ Commands:
   run              Execute tiering waterfall moves safely (supports --dry-run)
   heatd            Run fanotify (FAN_CLOSE_NOWRITE) read-heat collector daemon
   audit-collisions Read-only scan of relative-path collisions across pools (supports --pre-stage)
-  mergerfs         Print /etc/fstab line ('fstab') or live-apply branch modes ('sync') to MergerFS
+  mergerfs         Print /etc/fstab line ('fstab'), live-apply branches once ('sync'), or keep them
+                   in step with tier health ('watch': drops a hung network tier and re-attaches it)
   sync-critical    Mirror critical configs/keys (0700) across all healthy local Btrfs pools
   dedup            BLAKE3 cross-tier duplicate check + same-tier Btrfs FIDEDUPERANGE
   boost            Manually boost heat score of a relative path to queue promotion
@@ -522,50 +524,6 @@ func runAuditCollisions(args []string) {
 	}
 	if len(rep.Collisions) > shown {
 		fmt.Printf("\n... (%d more collisions omitted; pass --limit 0 or --json to view all)\n", len(rep.Collisions)-shown)
-	}
-}
-
-func runMergerFS(args []string) {
-	sub := "fstab"
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		sub = args[0]
-		args = args[1:]
-	}
-	fs := flag.NewFlagSet("mergerfs", flag.ExitOnError)
-	cfgPath := fs.String("config", defaultConfigPath, "Path to config.yaml")
-	_ = fs.Parse(args)
-
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		log.Fatalf("config error: %v", err)
-	}
-	for _, w := range cfg.Warnings() {
-		log.Printf("WARNING: %s", w)
-	}
-
-	switch sub {
-	case "fstab":
-		fmt.Println(cfg.MergerFSFstabLine())
-	case "sync":
-		ctrl := cfg.MergedMount + "/.mergerfs"
-		spec, skipped, err := cfg.ActiveMergerFSBranchSpec(func(t config.TierConfig) error {
-			return btrfs.VerifyMountPoint(t.MountPoint)
-		})
-		if err != nil {
-			log.Fatalf("mergerfs sync aborted: %v", err)
-		}
-		if len(skipped) > 0 {
-			log.Printf("WARNING: omitting unmounted optional tier(s) from MergerFS branches: [%s]", strings.Join(skipped, ", "))
-		}
-		if err := unix.Setxattr(ctrl, "user.mergerfs.branches", []byte(spec), 0); err != nil {
-			log.Fatalf("failed to live-update %s (is MergerFS mounted at %s and running as root?): %v", ctrl, cfg.MergedMount, err)
-		}
-		// Ensure first-found getattr and cached statfs are active so local file stats don't fan out to WAN JuiceFS tiers
-		_ = unix.Setxattr(ctrl, "user.mergerfs.func.getattr", []byte("ff"), 0)
-		_ = unix.Setxattr(ctrl, "user.mergerfs.cache.statfs", []byte("60"), 0)
-		log.Printf("live-updated MergerFS branches on %s: %s (func.getattr=ff, cache.statfs=60)", cfg.MergedMount, spec)
-	default:
-		log.Fatalf("unknown mergerfs subcommand %q (expected 'fstab' or 'sync')", sub)
 	}
 }
 

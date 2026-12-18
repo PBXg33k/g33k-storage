@@ -17,11 +17,11 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
-	"github.com/PBXg33k/g33k-storage/internal/btrfs"
 	"github.com/PBXg33k/g33k-storage/internal/config"
 	"github.com/PBXg33k/g33k-storage/internal/events"
 	"github.com/PBXg33k/g33k-storage/internal/planner"
 	"github.com/PBXg33k/g33k-storage/internal/store"
+	"github.com/PBXg33k/g33k-storage/internal/tiercheck"
 	"golang.org/x/sys/unix"
 	"lukechampine.com/blake3"
 )
@@ -236,15 +236,11 @@ func moveInodeGroup(
 	buf []byte,
 ) (string, error) {
 	primaryRel := filepath.FromSlash(op.Group.RelPaths[0])
-	if srcTier.RequiresMountPoint() {
-		if err := btrfs.VerifyMountPoint(srcTier.MountPoint); err != nil {
-			return "", fmt.Errorf("source tier %s unmounted: %w", srcTier.ID, err)
-		}
+	if err := tiercheck.Verify(srcTier); err != nil {
+		return "", fmt.Errorf("source tier %s unavailable: %w", srcTier.ID, err)
 	}
-	if dstTier.RequiresMountPoint() {
-		if err := btrfs.VerifyMountPoint(dstTier.MountPoint); err != nil {
-			return "", fmt.Errorf("destination tier %s unmounted: %w", dstTier.ID, err)
-		}
+	if err := tiercheck.Verify(dstTier); err != nil {
+		return "", fmt.Errorf("destination tier %s unavailable: %w", dstTier.ID, err)
 	}
 	srcPrimary := filepath.Join(srcTier.StorageRoot, primaryRel)
 	dstPrimary := filepath.Join(dstTier.StorageRoot, primaryRel)
@@ -535,10 +531,8 @@ func sweepStaleTempFiles(cfg *config.Config, skipTiers map[string]bool) {
 		if t.ReadOnly || skipTiers[t.ID] {
 			continue
 		}
-		if t.RequiresMountPoint() {
-			if err := btrfs.VerifyMountPoint(t.MountPoint); err != nil {
-				continue
-			}
+		if err := tiercheck.Verify(t); err != nil {
+			continue
 		}
 		_ = filepath.WalkDir(t.StorageRoot, func(path string, d os.DirEntry, err error) error {
 			if err != nil || d.IsDir() {

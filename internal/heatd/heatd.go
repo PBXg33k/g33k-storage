@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/PBXg33k/g33k-storage/internal/btrfs"
 	"github.com/PBXg33k/g33k-storage/internal/config"
 	"github.com/PBXg33k/g33k-storage/internal/store"
+	"github.com/PBXg33k/g33k-storage/internal/tiercheck"
 	"golang.org/x/sys/unix"
 )
 
@@ -121,13 +121,11 @@ func (d *Daemon) refreshMarks(fanFd int, logSuccess bool) {
 			continue
 		}
 		seen[t.MountPoint] = true
-		if t.RequiresMountPoint() {
-			if err := btrfs.VerifyMountPoint(t.MountPoint); err != nil {
-				if logSuccess {
-					log.Printf("[heatd] skipping unmounted tier %s (%s): %v", t.MountPoint, t.ID, err)
-				}
-				continue
+		if err := tiercheck.Verify(t); err != nil {
+			if logSuccess {
+				log.Printf("[heatd] skipping unavailable tier %s (%s): %v", t.MountPoint, t.ID, err)
 			}
+			continue
 		}
 		if _, err := os.Stat(t.MountPoint); err != nil {
 			if logSuccess {

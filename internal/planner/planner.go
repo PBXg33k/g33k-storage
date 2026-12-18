@@ -17,6 +17,7 @@ import (
 	"github.com/PBXg33k/g33k-storage/internal/btrfs"
 	"github.com/PBXg33k/g33k-storage/internal/config"
 	"github.com/PBXg33k/g33k-storage/internal/store"
+	"github.com/PBXg33k/g33k-storage/internal/tiercheck"
 )
 
 type ActionKind string
@@ -386,12 +387,10 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 				Tier:           t,
 				TargetExcluded: !filter.AllowsTargetTier(t),
 			}
-			if t.RequiresMountPoint() {
-				if err := btrfs.VerifyMountPoint(t.MountPoint); err != nil {
-					snap.Missing = true
-					snapshots[i] = snap
-					return
-				}
+			if err := tiercheck.Verify(t); err != nil {
+				snap.Missing = true
+				snapshots[i] = snap
+				return
 			}
 			usage, err := inspect(t.MountPoint, t.FSType)
 			if err != nil {

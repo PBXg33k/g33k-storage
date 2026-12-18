@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/PBXg33k/g33k-storage/internal/btrfs"
 	"github.com/PBXg33k/g33k-storage/internal/config"
+	"github.com/PBXg33k/g33k-storage/internal/tiercheck"
 	"golang.org/x/sys/unix"
 	"lukechampine.com/blake3"
 )
@@ -107,11 +107,9 @@ func ScanCollisions(ctx context.Context, cfg *config.Config, opts Options) (*Rep
 		wg.Add(1)
 		go func(i int, t config.TierConfig) {
 			defer wg.Done()
-			if t.RequiresMountPoint() {
-				if err := btrfs.VerifyMountPoint(t.MountPoint); err != nil {
-					fmt.Fprintf(os.Stderr, "[audit] skipping unmounted tier %s (%s): %v\n", t.ID, t.MountPoint, err)
-					return
-				}
+			if err := tiercheck.Verify(t); err != nil {
+				fmt.Fprintf(os.Stderr, "[audit] skipping unavailable tier %s (%s): %v\n", t.ID, t.MountPoint, err)
+				return
 			}
 			mappings := buildMappings(t, opts.PreStage)
 			var collected []struct {

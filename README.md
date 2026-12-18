@@ -14,7 +14,7 @@ Unified, multi-tier, deduplicated Linux storage orchestrator built around **Merg
 
 ## Highlights
 
-- **Single Namespace, Fault-Isolated Tiers:** Merges `/mnt/<tier>/storage` across NVMe, SATA SSD, USB SSD, iSCSI/SAS HDD, and encrypted S3 JuiceFS (`NC` / `RO`) under `/mnt/storage` with Linux 6.12+ `passthrough.io=rw` near-native throughput.
+- **Single Namespace, Fault-Isolated Tiers:** Merges `/mnt/<tier>/storage` across NVMe, SATA SSD, USB SSD, iSCSI/SAS HDD, NFS shares (probed before use and dropped live while they hang), and encrypted S3 JuiceFS (`NC` / `RO`) under `/mnt/storage` with Linux 6.12+ `passthrough.io=rw` near-native throughput.
 - **Strict Policy & Waterfall Engine:** Top-to-bottom path/extension/size rules (`AND` across fields, `OR` within lists), watermark-driven aging (`Tier 0 → 1 → 2 → 3 → 4`), emergency `min_free_bytes` age bypass, and multi-path hardlink preservation.
 - **Scanner-Proof `fanotify` Heat Daemon (`heatd`):** Tracks genuine file reads via `FAN_CLOSE_NOWRITE` while ignoring background scanners (`beesd`, `ffprobe`, `mediainfo`, `rsync`, `tdarr`), driving automatic Cold → Warm/Hot promotions and **cursor-aware TV season lookahead pre-staging**.
 - **Btrfs & Deduplication Safety:** Gates `beesd` on Btrfs unallocated space (`>5%`) to prevent metadata `ENOSPC`, pauses `beesd` during mover runs, verifies moves end-to-end with **BLAKE3**, cleans cross-tier shadow duplicates, and routes around degraded read-only pools.
@@ -104,6 +104,36 @@ sudo g33k-storage run --recall-small-files s3-archive --max-bytes 10GiB
 
 ---
 
+## Network Tiers (NFS)
+
+A tier with `fs_type: nfs` is a share mounted from another machine, typically hard-mounted so that a short outage
+pauses I/O instead of failing it. A hard mount never returns an error: every access waits until the server is back.
+So that one unreachable server cannot freeze the whole pool:
+
+```yaml
+  - id: nas
+    rank: 3
+    mount_point: /mnt/nas
+    storage_root: /mnt/nas        # the export itself may be the storage directory
+    fs_type: nfs
+    mergerfs_mode: NC             # recommended: only the mover places files there
+    probe_timeout: 10s            # default
+```
+
+- **Probe before use.** Before the planner, mover, heatd, audit, dedup or `status` touches the tier, it checks the
+  mount table (no file system access) and then runs `statfs` plus a directory listing in a child process, killed after
+  `probe_timeout`. A tier that does not answer is skipped like an unmounted one. Good answers are trusted for 30 s.
+- **`g33k-storage mergerfs watch`** runs as a service. Every `--interval` (15s) it checks all tiers, drops a failing
+  optional tier from MergerFS at once, and re-attaches it after `--recover-after` (3) good checks in a row. It also
+  re-attaches an optional tier that is mounted later, like `mergerfs sync`.
+- Network tiers are optional by default, never receive `critical_sync` replicas, and reject `bees_unit` and
+  `min_unallocated_pct`: the server manages its own file system.
+- **Limits.** Detection takes up to `interval + probe_timeout`. Calls already waiting on the server keep waiting until
+  it is back. MergerFS serves its control file with the same threads as file access, so if every MergerFS thread is
+  already waiting on the server, the branch cannot be dropped until one returns. A mover copy in progress waits too.
+
+---
+
 ## Events
 
 With `events.dir` set, g33k-storage appends one JSON object per line to `YYYY-MM-DD.ndjson` (UTC) in that directory, for dashboards and other readers:
@@ -188,9 +218,11 @@ sudo g33k-storage run --config /etc/g33k-storage/config.yaml --exclude-tiers s3-
 sudo g33k-storage run --config /etc/g33k-storage/config.yaml --include-tiers nvme-hot,sata-ssd,usb-ssd,nas-iscsi
 sudo g33k-storage run --config /etc/g33k-storage/config.yaml --target-tiers sata-ssd,nas-iscsi
 
-# 6. Generate boot-safe MergerFS fstab entry or live-sync mounted optional tiers
+# 6. Generate boot-safe MergerFS fstab entry, live-sync mounted optional tiers once, or keep syncing them
+#    (drops an unresponsive network tier and re-attaches it when it answers again)
 g33k-storage mergerfs fstab --config /etc/g33k-storage/config.yaml
 sudo g33k-storage mergerfs sync --config /etc/g33k-storage/config.yaml
+sudo g33k-storage mergerfs watch --config /etc/g33k-storage/config.yaml --interval 15s --recover-after 3
 
 # 7. Run the fanotify (FAN_CLOSE_NOWRITE) read-heat collector daemon
 sudo g33k-storage heatd --config /etc/g33k-storage/config.yaml
