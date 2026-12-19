@@ -52,3 +52,31 @@ func TestCollect(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestAvailable(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		tier  config.TierConfig
+		u     btrfs.Usage
+		want  uint64
+		limit string
+	}{
+		{"watermark", config.TierConfig{HighWatermarkPct: 90, MinFreeBytesParsed: 50}, btrfs.Usage{TotalBytes: 1000, UsedBytes: 700, FreeBytes: 300}, 200, LimitHighWatermark},
+		{"above watermark", config.TierConfig{HighWatermarkPct: 90}, btrfs.Usage{TotalBytes: 1000, UsedBytes: 950, FreeBytes: 50}, 0, LimitHighWatermark},
+		{"min free", config.TierConfig{HighWatermarkPct: 95, MinFreeBytesParsed: 200}, btrfs.Usage{TotalBytes: 1000, UsedBytes: 700, FreeBytes: 300}, 100, LimitMinFree},
+		{"min free exceeds size", config.TierConfig{HighWatermarkPct: 95, MinFreeBytesParsed: 2000}, btrfs.Usage{TotalBytes: 1000, FreeBytes: 1000}, 0, LimitMinFree},
+		{"file system has less", config.TierConfig{HighWatermarkPct: 100}, btrfs.Usage{TotalBytes: 1000, UsedBytes: 700, FreeBytes: 120}, 120, LimitFree},
+		{"small files excluded", config.TierConfig{HighWatermarkPct: 90, MinFileSizeParsed: 16}, btrfs.Usage{TotalBytes: 1000, UsedBytes: 700, FreeBytes: 300}, 200, LimitHighWatermark},
+		{"smallest file does not fit", config.TierConfig{HighWatermarkPct: 90, MinFileSizeParsed: 300}, btrfs.Usage{TotalBytes: 1000, UsedBytes: 700, FreeBytes: 300}, 0, LimitMinFileSize},
+		{"closed and full", config.TierConfig{HighWatermarkPct: 90, MinFileSizeParsed: 5000}, btrfs.Usage{TotalBytes: 1000, UsedBytes: 1000}, 0, LimitMinFileSize},
+		{"read-only tier", config.TierConfig{ReadOnly: true}, btrfs.Usage{TotalBytes: 1000, FreeBytes: 1000}, 0, LimitReadOnly},
+		{"degraded", config.TierConfig{HighWatermarkPct: 90}, btrfs.Usage{TotalBytes: 1000, FreeBytes: 1000, KernelReadOnly: true}, 0, LimitReadOnly},
+	} {
+		if got, limit := available(c.tier, c.u); got != c.want || limit != c.limit {
+			t.Errorf("%s: %d %s, want %d %s", c.name, got, limit, c.want, c.limit)
+		}
+	}
+	if s := build(config.TierConfig{}, btrfs.Usage{}, errors.New("gone")); s.AvailableBytes != nil {
+		t.Error("available reported for a tier that could not be inspected")
+	}
+}

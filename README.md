@@ -166,11 +166,12 @@ g33k-statsd serve --events <dir> --db <dir>/stats.db --timezone Europe/London
 | `/api/v1/daily` | Totals by day, outcome and direction | same |
 | `/api/v1/moves` | Single moves, newest first | `outcome`, `kind`, `direction`, `src`, `dst`, `tier`, `run`, `from`, `to`, `limit`, `before` |
 | `/api/v1/runs` | Runs and failed starts, newest first, with progress of a running one | `limit`, `before` |
-| `/api/v1/usage`, `/api/v1/usage/daily` | Tiers now, and at the end of each day | `from`, `to` (daily only) |
+| `/api/v1/usage`, `/api/v1/usage/daily` | Tiers now with `available_bytes` (what the mover may still place there) and its limit, and tiers at the end of each day | `from`, `to` (daily only) |
 | `/api/v1/status`, `/healthz` | State of the daemon itself | |
 
 - **It has no access control and shows file names.** It listens on loopback by default; put it behind an authenticating proxy. If it can also be reached directly, pass `--hosts`, so that no website can read it through a visitor's browser.
-- `--shared Name=tier,tier` shows tiers on one shared capacity together, without percentages of their own.
+- `--shared Name=tier,tier` shows tiers on one shared capacity together, without percentages of their own. Their available space is the largest of the volumes', since adding them up could count the same space twice. What other data uses of the shared capacity is not measured.
+- Available space requires usage recorded by a `g33k-storage` that reports it. Until then the page shows "Not recorded yet".
 - The page loads nothing from elsewhere and has no controls that change anything.
 - Direction compares tier ranks: `up` is to a faster tier. Moves within a rank are `lateral`.
 - Moves and runs are kept for a year, usage samples for 90 days, and daily totals forever. Totals older than the event files cannot be rebuilt: run `g33k-statsd backup --db <db> --to <dir>` daily.

@@ -35,6 +35,8 @@ button { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--fill); outline-offset: 2px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
+#free-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 10px; }
+#free { padding: 0 14px 6px; } #free th:first-child { position: sticky; left: 0; background: var(--surface); } #free th:last-child, #free td:last-child { text-align: left; } #free td:last-child { white-space: normal; min-width: 8em; } #free tbody tr:last-child > * { border: 0; }
 #tiers { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 10px; }
 .row { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
 .row > * { min-width: 0; }
@@ -94,6 +96,7 @@ dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 8px 
 #more { margin-top: 10px; width: 100%; }
 .empty { color: var(--ink2); padding: 12px 0; }
 @media (max-width: 560px) {
+  #free th, #free td { padding: 6px 4px; } #free thead th { white-space: normal; }
   #feed-filters, #filters { display: grid; grid-template-columns: 1fr 1fr; }
   label select { max-width: none; width: 100%; }
 }

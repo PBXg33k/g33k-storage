@@ -112,6 +112,57 @@ function groupCard(g, tiers) {
     tiers.map((t) => el('div', { class: 'row sub' }, el('span', {}, t.id + (t.read_only ? ' (read-only)' : '')),
       el('span', {}, t.error ? stateBadge(TIER_STATES, t.state) : bytes(t.used_bytes)))));
 }
+
+// ---- free space
+function limitText(t) {
+  switch (t.available_limit) {
+    case 'read_only': return 'Read-only';
+    case 'free': return 'Free space';
+    case 'min_free': return `Keeps ${bytes(t.min_free_bytes)} free`;
+    case 'min_file_size': return t.min_file_size > t.total_bytes ? 'Closed to new files' : `Only files from ${bytes(t.min_file_size)}`;
+    case 'high_watermark': return `High watermark ${t.high_watermark_pct}%`;
+    default: return t.available_limit || '';
+  }
+}
+function freeRow(t) {
+  const known = !t.error && t.available_bytes !== undefined;
+  // Nobody can write to what is free on a read-only tier.
+  const free = t.error ? null : t.available_limit === 'read_only' || t.read_only ? 0 : t.free_bytes;
+  return { name: t.id, free, total: t.error ? null : t.total_bytes, avail: known ? t.available_bytes : null,
+    note: t.error ? (TIER_STATES[t.state] || [])[2] || t.state : !known ? 'Not recorded yet' : limitText(t) };
+}
+// One figure for volumes that share a capacity: adding them up could count the same space twice.
+function groupRow(g, tiers) {
+  const rows = tiers.map(freeRow), missing = rows.some((r) => r.free === null), best = rows.reduce((a, b) => (b.avail ?? -1) > (a.avail ?? -1) ? b : a);
+  const max = (key) => rows.some((r) => r[key] !== null) ? Math.max(...rows.map((r) => r[key] ?? 0)) : null;
+  return { name: g.name, free: max('free'), total: null, avail: max('avail'), partial: { free: missing, avail: rows.some((r) => r.avail === null) },
+    note: [best.avail === null ? 'Not known' : `${best.note} (${best.name})`, missing && 'not every volume answered'].filter(Boolean).join(', ') };
+}
+function showFree(u) {
+  const grouped = new Set(groups.flatMap((g) => g.tiers));
+  const rows = u.tiers.filter((t) => !grouped.has(t.id)).sort((a, b) => byRank(a.id, b.id)).map(freeRow), local = rows.length;
+  for (const g of groups) {
+    const ts = u.tiers.filter((t) => g.tiers.includes(t.id));
+    if (ts.length) rows.push(groupRow(g, ts));
+  }
+  const totalOf = (rs, key) => rs.some((r) => r[key] !== null) ? rs.reduce((s, r) => s + (r[key] ?? 0), 0) : null;
+  const incomplete = (rs, key) => rs.some((r) => r[key] === null || r.partial?.[key]);
+  const amount = (n, part) => n === null ? '–' : (part ? 'at least ' : '') + bytes(n);
+  const tile = (label, rs) => el('div', { class: 'card' }, el('div', { class: 'sub' }, label),
+    el('div', { class: 'value' }, amount(totalOf(rs, 'avail'), incomplete(rs, 'avail'))),
+    el('div', { class: 'sub' }, `available for moves · ${amount(totalOf(rs, 'free'), incomplete(rs, 'free'))} free`));
+  const shared = rows.slice(local), tiles = rows.length ? [tile('Pool', rows)] : [];
+  if (shared.length && local) tiles.push(tile(`Without ${shared.map((r) => r.name).join(', ')}`, rows.slice(0, local)), ...shared.map((r) => tile(r.name, [r])));
+  replace($('#free-tiles'), tiles);
+  $('#free').hidden = !rows.length;
+  replace($('#free'), el('table', {},
+    el('thead', {}, el('tr', {}, ['Tier', 'Available for moves', 'Free', 'Limited by'].map((h) => el('th', { scope: 'col' }, h)))),
+    el('tbody', {}, rows.map((r) => el('tr', {}, el('th', { scope: 'row' }, r.name), el('td', {}, el('strong', {}, amount(r.avail, r.partial?.avail))),
+      el('td', {}, amount(r.free, r.partial?.free), r.total > 0 && ` (${((r.free / r.total) * 100).toFixed(1)}%)`), el('td', {}, r.note))))));
+  $('#free-note').textContent = !u.ts ? 'No usage has been recorded yet.' : [u.stale ? `⚠ Outdated: last recorded ${when(u.ts)}.` : `Recorded ${when(u.ts)}.`,
+    'Available for moves is what the mover may still place on a tier, within its watermark and minimum free space.',
+    ...shared.map((r) => `${r.name} is limited by its volumes’ own capacity here; what is left of the shared capacity is not measured.`)].join(' ');
+}
 function showTiers(u) {
   ranks = Object.fromEntries(u.tiers.map((t) => [t.id, t.rank]));
   const grouped = new Set(groups.flatMap((g) => g.tiers));
@@ -121,6 +172,7 @@ function showTiers(u) {
     if (ts.length) cards.push(groupCard(g, ts));
   }
   replace($('#tiers'), cards);
+  showFree(u);
   $('#tiers-note').textContent = !u.ts ? 'No usage has been recorded yet.' : u.stale ? `⚠ Outdated: last recorded ${when(u.ts)}. A mount may not be answering.` : `Recorded ${when(u.ts)}. Marks show the low and high watermarks.`;
 }
 
