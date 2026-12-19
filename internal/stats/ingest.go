@@ -206,6 +206,12 @@ func (d *DB) ingestLine(tx *sql.Tx, line []byte) error {
 			return err
 		}
 		return nil
+	case "move_start":
+		ev, err := decode[events.MoveStart](line)
+		if err != nil {
+			return err
+		}
+		return d.ingestMoveStart(tx, h, ev.MoveInfo, ts)
 	case "move":
 		ev, err := decode[events.Move](line)
 		if err != nil {
@@ -232,10 +238,13 @@ func (d *DB) ingestLine(tx *sql.Tx, line []byte) error {
 		if err := ensureRun(tx, h.RunID, ts); err != nil {
 			return err
 		}
+		if _, err := tx.Exec("DELETE FROM active_moves WHERE run_id = ?", h.RunID); err != nil {
+			return err
+		}
 		_, err = tx.Exec(`UPDATE runs SET ended = ?, status = ?, stage = ?, error = ?, exit_code = ?, attempted = ?, succeeded = ?,
-			skipped_open = ?, skipped_other = ?, failed = ?, bytes_moved = ?, duration_ms = ? WHERE run_id = ?`,
+			skipped_open = ?, skipped_other = ?, failed = ?, bytes_moved = ?, peak_concurrency = MAX(peak_concurrency, ?), duration_ms = ? WHERE run_id = ?`,
 			ts, ev.Status, ev.Stage, ev.Error, ev.ExitCode, ev.Attempted, ev.Succeeded,
-			ev.SkippedOpen, ev.SkippedOther, ev.Failed, int64(ev.BytesMoved), ev.DurationMS, h.RunID)
+			ev.SkippedOpen, ev.SkippedOther, ev.Failed, int64(ev.BytesMoved), ev.PeakConcurrency, ev.DurationMS, h.RunID)
 		return err
 	case "unit_result":
 		ev, err := decode[events.UnitResult](line)
@@ -250,7 +259,10 @@ func (d *DB) ingestLine(tx *sql.Tx, line []byte) error {
 			return nil
 		}
 		// The service has stopped, so a run of it without an end was killed.
-		_, err = tx.Exec("UPDATE runs SET status = 'interrupted' WHERE invocation_id = ? AND ended IS NULL", ev.InvocationID)
+		if _, err = tx.Exec("UPDATE runs SET status = 'interrupted' WHERE invocation_id = ? AND ended IS NULL", ev.InvocationID); err != nil {
+			return err
+		}
+		_, err = tx.Exec("DELETE FROM active_moves WHERE run_id IN (SELECT run_id FROM runs WHERE ended IS NOT NULL OR status <> 'running')")
 		return err
 	case "tier_usage":
 		ev, err := decode[struct{ Tiers []tierstat.Tier }](line)
@@ -258,6 +270,11 @@ func (d *DB) ingestLine(tx *sql.Tx, line []byte) error {
 			return err
 		}
 		return d.ingestUsage(tx, h.TS, ev.Tiers, line)
+	case "tier_projection":
+		if _, err := decode[events.TierProjection](line); err != nil {
+			return err
+		}
+		return keepLatest(tx, "projection", ts, line)
 	}
 	return errBadLine
 }
@@ -282,10 +299,47 @@ func (d *DB) ingestRunStart(tx *sql.Tx, ev events.RunStart, ts int64) error {
 	}
 	if ev.Trigger == "service" {
 		// systemd runs the service once at a time. A manual run proves nothing yet: it may fail on the lock.
-		_, err := tx.Exec("UPDATE runs SET status = 'interrupted' WHERE ended IS NULL AND trigger = 'service' AND started < ? AND run_id <> ?", ts, ev.RunID)
+		if _, err := tx.Exec("UPDATE runs SET status = 'interrupted' WHERE ended IS NULL AND trigger = 'service' AND started < ? AND run_id <> ?", ts, ev.RunID); err != nil {
+			return err
+		}
+		_, err := tx.Exec("DELETE FROM active_moves WHERE run_id IN (SELECT run_id FROM runs WHERE ended IS NOT NULL OR status <> 'running')")
 		return err
 	}
 	return nil
+}
+
+func (d *DB) ingestMoveStart(tx *sql.Tx, h events.Header, m events.MoveInfo, ts int64) error {
+	op := m.Op
+	if op <= 0 {
+		op = int(h.Seq)
+	}
+	if err := ensureRun(tx, h.RunID, ts); err != nil {
+		return err
+	}
+	// Starting a copy needs the mover's lock, so any earlier running run is over.
+	if _, err := tx.Exec(`UPDATE runs SET status = 'interrupted' WHERE ended IS NULL AND status = 'running' AND run_id <> ?
+		AND started < (SELECT started FROM runs WHERE run_id = ?)`, h.RunID, h.RunID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM active_moves WHERE run_id IN (SELECT run_id FROM runs WHERE ended IS NOT NULL OR status <> 'running')"); err != nil {
+		return err
+	}
+	paths, err := json.Marshal(m.Paths)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO active_moves (run_id, op, seq, ts, kind, src, src_rank, dst, dst_rank, direction, size, paths, path_count, rescue)
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE EXISTS (SELECT 1 FROM runs WHERE run_id = ? AND ended IS NULL AND status = 'running')
+		  AND NOT EXISTS (SELECT 1 FROM moves WHERE run_id = ? AND op = ? AND op > 0)`,
+		h.RunID, op, h.Seq, ts, m.Kind, m.Src, m.SrcRank, m.Dst, m.DstRank, direction(m.SrcRank, m.DstRank),
+		m.Size, string(paths), len(m.Paths), m.Rescue,
+		h.RunID, h.RunID, op); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE runs SET peak_concurrency = MAX(peak_concurrency, (SELECT COUNT(*) FROM active_moves WHERE run_id = ?)) WHERE run_id = ?`,
+		h.RunID, h.RunID)
+	return err
 }
 
 type moveRow struct {
@@ -299,6 +353,11 @@ type moveRow struct {
 }
 
 func (d *DB) ingestMove(tx *sql.Tx, m moveRow) error {
+	if m.Op > 0 {
+		if _, err := tx.Exec("DELETE FROM active_moves WHERE run_id = ? AND op = ?", m.RunID, m.Op); err != nil {
+			return err
+		}
+	}
 	added, err := d.insertMove(tx, m, true)
 	if err != nil || !added {
 		return err
@@ -307,8 +366,11 @@ func (d *DB) ingestMove(tx *sql.Tx, m moveRow) error {
 		return err
 	}
 	// Moving needs the mover's lock, so any earlier run is over.
-	_, err = tx.Exec(`UPDATE runs SET status = 'interrupted' WHERE ended IS NULL AND status = 'running' AND run_id <> ?
-		AND started < (SELECT started FROM runs WHERE run_id = ?)`, m.RunID, m.RunID)
+	if _, err = tx.Exec(`UPDATE runs SET status = 'interrupted' WHERE ended IS NULL AND status = 'running' AND run_id <> ?
+		AND started < (SELECT started FROM runs WHERE run_id = ?)`, m.RunID, m.RunID); err != nil {
+		return err
+	}
+	_, err = tx.Exec("DELETE FROM active_moves WHERE run_id IN (SELECT run_id FROM runs WHERE ended IS NOT NULL OR status <> 'running')")
 	return err
 }
 
@@ -321,10 +383,10 @@ func (d *DB) insertMove(tx *sql.Tx, m moveRow, row bool) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		res, err := tx.Exec(`INSERT OR IGNORE INTO moves (run_id, seq, ts, day, outcome, skip, kind, reason, rule, src, src_rank,
+		res, err := tx.Exec(`INSERT OR IGNORE INTO moves (run_id, seq, op, ts, day, outcome, skip, kind, reason, rule, src, src_rank,
 			dst, dst_rank, direction, size, paths, path_count, duration_ms, error, rescue, approx)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			m.RunID, m.Seq, m.TS.UnixMilli(), day, m.outcome, m.skip, m.Kind, m.Reason, m.Rule, m.Src, m.SrcRank,
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			m.RunID, m.Seq, m.Op, m.TS.UnixMilli(), day, m.outcome, m.skip, m.Kind, m.Reason, m.Rule, m.Src, m.SrcRank,
 			m.Dst, m.DstRank, dir, m.Size, string(paths), len(m.Paths), m.duration, m.error, m.Rescue, m.approx)
 		if err != nil {
 			return false, err
@@ -355,14 +417,19 @@ func (d *DB) ingestUsage(tx *sql.Tx, at time.Time, tiers []tierstat.Tier, line [
 			return err
 		}
 	}
+	return keepLatest(tx, "usage", ts, line)
+}
+
+// keepLatest stores line in meta under key, unless a newer one is stored already.
+func keepLatest(tx *sql.Tx, key string, ts int64, line []byte) error {
 	var last int64
-	if err := tx.QueryRow("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'usage_ts'").Scan(&last); err != nil && err != sql.ErrNoRows {
+	if err := tx.QueryRow("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?", key+"_ts").Scan(&last); err != nil && err != sql.ErrNoRows {
 		return err
 	}
 	if ts < last {
 		return nil
 	}
-	return setMeta(tx, map[string]string{"usage_ts": strconv.FormatInt(ts, 10), "usage": string(line)})
+	return setMeta(tx, map[string]string{key + "_ts": strconv.FormatInt(ts, 10), key: string(line)})
 }
 
 func setMeta(tx *sql.Tx, kv map[string]string) error {

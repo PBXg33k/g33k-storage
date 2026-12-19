@@ -29,6 +29,11 @@ type Tier struct {
 	HighWatermarkPct float64 `json:"high_watermark_pct"`
 	LowWatermarkPct  float64 `json:"low_watermark_pct"`
 	MinFileSize      int64   `json:"min_file_size,omitempty"`
+	MinFreeBytes     uint64  `json:"min_free_bytes,omitempty"`
+	// AvailableBytes is how much the mover may still place on this tier, and AvailableLimit is what stops it there.
+	// Nil if the tier could not be inspected, or if recorded before this field existed.
+	AvailableBytes *uint64 `json:"available_bytes,omitempty"`
+	AvailableLimit string  `json:"available_limit,omitempty"`
 
 	Usage  btrfs.Usage       `json:"-"`
 	Config config.TierConfig `json:"-"`
@@ -101,7 +106,8 @@ func build(t config.TierConfig, u btrfs.Usage, err error) Tier {
 	s := Tier{
 		ID: t.ID, Rank: t.Rank, FSType: t.FSType, MergerFSMode: t.MergerFSMode, ReadOnly: t.ReadOnly,
 		HighWatermarkPct: t.HighWatermarkPct, LowWatermarkPct: t.LowWatermarkPct, MinFileSize: t.MinFileSizeParsed,
-		State: "OK", Usage: u, Config: t, Err: err,
+		MinFreeBytes: t.MinFreeBytesParsed,
+		State:        "OK", Usage: u, Config: t, Err: err,
 	}
 	if err != nil {
 		s.Error = err.Error()
@@ -112,6 +118,8 @@ func build(t config.TierConfig, u btrfs.Usage, err error) Tier {
 		return s
 	}
 	s.TotalBytes, s.UsedBytes, s.FreeBytes = u.TotalBytes, u.UsedBytes, u.FreeBytes
+	avail, limit := available(t, u)
+	s.AvailableBytes, s.AvailableLimit = &avail, limit
 	if !t.ReadOnly && u.KernelReadOnly {
 		s.State = "DEGRADED_RO"
 	}
@@ -128,4 +136,36 @@ func build(t config.TierConfig, u btrfs.Usage, err error) Tier {
 		s.State = "ABOVE_HIGH_WM"
 	}
 	return s
+}
+
+// What limits Tier.AvailableBytes.
+const (
+	LimitFree          = "free"
+	LimitHighWatermark = "high_watermark"
+	LimitMinFree       = "min_free"
+	LimitMinFileSize   = "min_file_size" // the smallest file it accepts does not fit
+	LimitReadOnly      = "read_only"
+)
+
+// available follows the planner's rules for accepting a file, and never exceeds what the file system reports as free.
+func available(t config.TierConfig, u btrfs.Usage) (uint64, string) {
+	if t.ReadOnly || u.KernelReadOnly {
+		return 0, LimitReadOnly
+	}
+	left := func(limit uint64) uint64 { return limit - min(limit, u.UsedBytes) }
+	avail, limit := min(u.FreeBytes, left(u.TotalBytes)), LimitFree
+	if n := left(u.TotalBytes - min(u.TotalBytes, t.MinFreeBytesParsed)); n < avail {
+		avail, limit = n, LimitMinFree
+	}
+	if n := left(uint64(float64(u.TotalBytes) * t.HighWatermarkPct / 100)); n < avail {
+		avail, limit = n, LimitHighWatermark
+	}
+	if t.MinFileSizeParsed > 0 && avail < uint64(t.MinFileSizeParsed) {
+		// Keep a full tier's own reason, unless no file it accepts could ever fit.
+		if avail > 0 || uint64(t.MinFileSizeParsed) > u.TotalBytes {
+			limit = LimitMinFileSize
+		}
+		avail = 0
+	}
+	return avail, limit
 }
