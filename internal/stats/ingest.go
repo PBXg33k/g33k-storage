@@ -270,6 +270,11 @@ func (d *DB) ingestLine(tx *sql.Tx, line []byte) error {
 			return err
 		}
 		return d.ingestUsage(tx, h.TS, ev.Tiers, line)
+	case "tier_projection":
+		if _, err := decode[events.TierProjection](line); err != nil {
+			return err
+		}
+		return keepLatest(tx, "projection", ts, line)
 	}
 	return errBadLine
 }
@@ -412,14 +417,19 @@ func (d *DB) ingestUsage(tx *sql.Tx, at time.Time, tiers []tierstat.Tier, line [
 			return err
 		}
 	}
+	return keepLatest(tx, "usage", ts, line)
+}
+
+// keepLatest stores line in meta under key, unless a newer one is stored already.
+func keepLatest(tx *sql.Tx, key string, ts int64, line []byte) error {
 	var last int64
-	if err := tx.QueryRow("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'usage_ts'").Scan(&last); err != nil && err != sql.ErrNoRows {
+	if err := tx.QueryRow("SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?", key+"_ts").Scan(&last); err != nil && err != sql.ErrNoRows {
 		return err
 	}
 	if ts < last {
 		return nil
 	}
-	return setMeta(tx, map[string]string{"usage_ts": strconv.FormatInt(ts, 10), "usage": string(line)})
+	return setMeta(tx, map[string]string{key + "_ts": strconv.FormatInt(ts, 10), key: string(line)})
 }
 
 func setMeta(tx *sql.Tx, kv map[string]string) error {

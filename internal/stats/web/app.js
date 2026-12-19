@@ -92,14 +92,33 @@ function meter(label, pct, marks = []) {
   for (const p of marks) { const b = el('b'); b.style.left = `calc(${p}% - 1px)`; m.append(b); }
   return m;
 }
-function tierCard(t) {
+// Where a tier ends up once every pending move is done. Shown in grey when outdated, not hidden: still a hint.
+// It is reached once current usage is within 0.25% of the capacity of it.
+function projection(proj, t) {
+  const p = proj?.tiers.find((x) => x.id === t.id);
+  if (!p || !p.total_bytes || (!p.in_bytes && !p.out_bytes)) return null;
+  const pct = (p.projected_bytes / p.total_bytes) * 100, left = p.projected_bytes - t.used_bytes;
+  const reached = Math.abs(left) <= p.total_bytes * 0.0025;
+  const text = `${pct.toFixed(1)}% after planned moves ` + (reached ? '· on target' : `(${left < 0 ? '−' : '+'}${bytes(Math.abs(left))} to go)`);
+  const tip = `Planned ${when(proj.ts)}${proj.stale ? ' (outdated)' : ''}: ${bytes(p.in_bytes)} in (${count(p.moves_in, 'move')}), ` +
+    `${bytes(p.out_bytes)} out (${count(p.moves_out, 'move')}). Usage once every pending move is done, without the per-run limit.`;
+  return { pct, text, tip, cls: proj.stale ? 'proj stale' : reached ? 'proj reached' : 'proj' };
+}
+function tierCard(t, proj) {
   const card = el('div', { class: 'card' }, el('div', { class: 'row' }, el('span', { class: 'name' }, t.id), stateBadge(TIER_STATES, t.state)));
   if (t.error) { card.append(el('p', { class: 'err' }, t.error)); return card; }
   const pct = t.total_bytes ? (t.used_bytes / t.total_bytes) * 100 : 0;
   const marks = t.read_only ? [] : [t.low_watermark_pct, t.high_watermark_pct].filter((p) => p > 0 && p < 100);
+  const pr = projection(proj, t), bar = meter(`${pct.toFixed(1)}% used${pr ? `, ${pr.text}` : ''}`, pct, marks);
+  if (pr) {
+    const m = el('s', { class: pr.cls, title: pr.tip }, '▼');
+    m.style.left = `${Math.min(100, Math.max(0, pr.pct))}%`;
+    bar.append(m);
+  }
   card.append(
-    meter(`${pct.toFixed(1)}% used`, pct, marks),
+    bar,
     el('div', { class: 'row sub' }, el('span', {}, `${bytes(t.used_bytes)} of ${bytes(t.total_bytes)}`), el('span', {}, `${pct.toFixed(1)}%`)),
+    ...(pr ? [el('div', { class: `sub ${pr.cls}`, title: pr.tip }, `▼ ${pr.text}${proj.stale ? ` · outdated, planned ${when(proj.ts)}` : ''}`)] : []),
     el('div', { class: 'sub' }, [`${bytes(t.free_bytes)} free`, t.unallocated_bytes !== undefined && `${bytes(t.unallocated_bytes)} unallocated`, t.read_only && 'read-only', marks.length && `target ${t.low_watermark_pct}–${t.high_watermark_pct}%`].filter(Boolean).join(' · ')));
   return card;
 }
@@ -166,14 +185,14 @@ function showFree(u) {
 function showTiers(u) {
   ranks = Object.fromEntries(u.tiers.map((t) => [t.id, t.rank]));
   const grouped = new Set(groups.flatMap((g) => g.tiers));
-  const cards = u.tiers.filter((t) => !grouped.has(t.id)).sort((a, b) => byRank(a.id, b.id)).map(tierCard);
+  const cards = u.tiers.filter((t) => !grouped.has(t.id)).sort((a, b) => byRank(a.id, b.id)).map((t) => tierCard(t, u.projection));
   for (const g of groups) {
     const ts = u.tiers.filter((t) => g.tiers.includes(t.id));
     if (ts.length) cards.push(groupCard(g, ts));
   }
   replace($('#tiers'), cards);
   showFree(u);
-  $('#tiers-note').textContent = !u.ts ? 'No usage has been recorded yet.' : u.stale ? `⚠ Outdated: last recorded ${when(u.ts)}. A mount may not be answering.` : `Recorded ${when(u.ts)}. Marks show the low and high watermarks.`;
+  $('#tiers-note').textContent = !u.ts ? 'No usage has been recorded yet.' : u.stale ? `⚠ Outdated: last recorded ${when(u.ts)}. A mount may not be answering.` : `Recorded ${when(u.ts)}. Marks show the low and high watermarks${u.projection ? ', ▼ the usage once every planned move is done' : ''}.`;
 }
 
 // ---- runs

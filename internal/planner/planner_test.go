@@ -24,6 +24,7 @@ type env struct {
 	cfg   *config.Config
 	usage map[string]btrfs.Usage
 	st    *store.Store
+	opts  planner.Options
 }
 
 const (
@@ -96,9 +97,9 @@ func (e *env) plan() *planner.Plan {
 	if err := e.cfg.NormalizeAndValidate(); err != nil {
 		e.t.Fatal(err)
 	}
-	p, err := planner.BuildPlanWithOptions(e.cfg, e.st, planner.Options{
-		InspectMount: func(mp, _ string) (btrfs.Usage, error) { return e.usage[mp], nil },
-	})
+	opts := e.opts
+	opts.InspectMount = func(mp, _ string) (btrfs.Usage, error) { return e.usage[mp], nil }
+	p, err := planner.BuildPlanWithOptions(e.cfg, e.st, opts)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -427,6 +428,36 @@ func TestRecallLimits(t *testing.T) {
 		e.file("t4", "r1", 400, 400)
 		wantMoves(t, e.plan(), "demote d1 t2->t3", "demote d2 t2->t3")
 	})
+}
+
+func TestWholeBacklogIgnoresRunLimits(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Mover.MaxBytesPerRun = "10000B"
+	e.cfg.Mover.MaxRecallFilesPerRun = 1
+	e.tier("t2", 2, tight, "")
+	e.tier("t3", 3, roomy, "")
+	e.tier("t4", 4, roomy, "4KiB").RecallSmallFiles = true
+	e.file("t2", "d1", 9000, 400)
+	e.file("t2", "d2", 6000, 400)
+	e.file("t4", "r1", 400, 400)
+	e.file("t4", "r2", 500, 400)
+	if p := e.plan(); p.TotalBytes > 10000 || len(p.Moves) != 2 {
+		t.Fatalf("one run: %d move(s), %d bytes", len(p.Moves), p.TotalBytes)
+	}
+
+	e.opts.WholeBacklog = true
+	p := e.plan()
+	wantMoves(t, p, "demote d1 t2->t3", "demote d2 t2->t3", "recall r1 t4->t3", "recall r2 t4->t3")
+	used := map[string]uint64{}
+	for _, s := range p.Tiers {
+		used[s.Tier.ID] = s.ProjectedUsed - s.Usage.UsedBytes
+		if s.Tier.ID == "t4" || s.Tier.ID == "t2" {
+			used[s.Tier.ID] = s.Usage.UsedBytes - s.ProjectedUsed
+		}
+	}
+	if used["t2"] != 15000 || used["t3"] != 15900 || used["t4"] != 900 {
+		t.Fatalf("projected changes %v", used)
+	}
 }
 
 func TestEnableRecall(t *testing.T) {

@@ -45,6 +45,11 @@ button { cursor: pointer; }
 .meter { position: relative; height: 10px; margin: 10px 0 6px; border-radius: 5px; background: var(--track); }
 .meter > i { position: absolute; inset: 0 auto 0 0; border-radius: 5px; background: var(--fill); }
 .meter > b { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--ink2); }
+.meter > s { --proj: var(--ink); position: absolute; top: -8px; bottom: -3px; width: 2px; transform: translateX(-50%); background: var(--proj); font-size: 0; text-decoration: none; cursor: default; }
+.meter > s::before { content: ""; position: absolute; left: 50%; top: -1px; transform: translateX(-50%); border: 5px solid transparent; border-bottom: 0; border-top: 7px solid var(--proj); }
+.meter:has(> s) { margin-top: 18px; }
+.sub.proj { color: var(--ink2); } .sub.proj.stale { color: var(--muted); } .meter > s.stale { --proj: var(--muted); opacity: .7; }
+.meter > s.reached { --proj: var(--good); } .sub.proj.reached { color: var(--good); }
 .badge { display: inline-flex; align-items: baseline; gap: 5px; white-space: nowrap; font-size: 13px; color: var(--ink2); }
 .badge::before { content: attr(data-icon); font-weight: 700; }
 .badge.good::before { color: var(--good); } .badge.warning::before { color: var(--ink); background: var(--warning); color: #0b0b0b; border-radius: 4px; padding: 0 5px; }

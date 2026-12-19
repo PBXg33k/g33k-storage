@@ -342,6 +342,9 @@ type InspectMountFunc func(mountPoint string, fsType string) (btrfs.Usage, error
 type Options struct {
 	InspectMount InspectMountFunc
 	Filter       TargetFilter
+	// WholeBacklog ignores max_bytes_per_run and max_recall_files_per_run, so the plan shows where every
+	// tier ends up once all pending moves are done, instead of what a single run would do.
+	WholeBacklog bool
 }
 
 func BuildPlan(cfg *config.Config, st *store.Store) (*Plan, error) {
@@ -466,6 +469,10 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 
 	minAgeSec := int64(cfg.Mover.MinFileAgeMinutes) * 60
 	maxRunBytes := cfg.Mover.MaxBytesPerRunParsed
+	maxRecallFiles := cfg.Mover.MaxRecallFilesPerRun
+	if opts.WholeBacklog {
+		maxRunBytes, maxRecallFiles = 0, math.MaxInt
+	}
 	var totalPlanned uint64
 	var moves []MoveOp
 	plannedGroup := make(map[string]bool) // "tierID:ino"
@@ -617,7 +624,7 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 	fullRunBytes := maxRunBytes
 	if maxRunBytes > 0 {
 		var reserve uint64
-		for _, rc := range recalls[:min(len(recalls), cfg.Mover.MaxRecallFilesPerRun)] {
+		for _, rc := range recalls[:min(len(recalls), maxRecallFiles)] {
 			reserve += uint64(rc.g.Size)
 		}
 		maxRunBytes -= min(reserve, maxRunBytes/10)
@@ -806,7 +813,7 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 	maxRunBytes = fullRunBytes
 	recalled := 0
 	for _, rc := range recalls {
-		if recalled >= cfg.Mover.MaxRecallFilesPerRun {
+		if recalled >= maxRecallFiles {
 			break
 		}
 		src := &snapshots[rc.srcIdx]

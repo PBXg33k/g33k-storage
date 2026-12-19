@@ -526,6 +526,30 @@ func TestAPI(t *testing.T) {
 	}
 }
 
+func TestProjection(t *testing.T) {
+	d, f := newDB(t), newFeed(t)
+	if u, err := d.Usage(base); err != nil || u.Projection != nil {
+		t.Fatal(u, err)
+	}
+	tier := func(projected uint64) []events.ProjectedTier {
+		return []events.ProjectedTier{{ID: "t0", TotalBytes: 100, UsedBytes: 80, ProjectedBytes: projected, OutBytes: 80 - projected, MovesOut: 1}}
+	}
+	f.add("P2", "tier_projection", 60, events.TierProjection{Moves: 1, Bytes: 30, Tiers: tier(50)})
+	f.add("P1", "tier_projection", 0, events.TierProjection{Moves: 1, Bytes: 20, Tiers: tier(60)}) // older, read later
+	scan(t, d, f)
+	u, err := d.Usage(base.Add(2 * time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := u.Projection
+	if p == nil || p.Stale || p.Bytes != 30 || len(p.Tiers) != 1 || p.Tiers[0].ProjectedBytes != 50 || !p.TS.Equal(base.Add(time.Hour)) {
+		t.Fatalf("%+v", p)
+	}
+	if u, _ := d.Usage(base.Add(6 * time.Hour)); !u.Projection.Stale {
+		t.Fatal("not stale")
+	}
+}
+
 // The reader must understand exactly what the emitter writes.
 func TestRealEmitter(t *testing.T) {
 	d := newDB(t)
@@ -537,6 +561,7 @@ func TestRealEmitter(t *testing.T) {
 	e.Emit(&m)
 	e.Emit(&events.RunEnd{Status: events.StatusOK, Attempted: 1, Succeeded: 1, BytesMoved: 4})
 	e.Emit(&events.TierUsage{Tiers: []tierstat.Tier{{ID: "t0", UsedBytes: 3}}})
+	e.Emit(&events.TierProjection{Tiers: []events.ProjectedTier{{ID: "t0", ProjectedBytes: 2}}})
 	if err := d.Scan(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -547,6 +572,9 @@ func TestRealEmitter(t *testing.T) {
 	ms, _ := d.Moves(MovesFilter{Limit: 5})
 	if len(rs) != 1 || rs[0].Status != "ok" || len(ms) != 1 || ms[0].Paths[1] != "bad�" {
 		t.Fatalf("%+v %+v", rs, ms)
+	}
+	if u, _ := d.Usage(time.Now()); u.Projection == nil || u.Projection.Tiers[0].ProjectedBytes != 2 {
+		t.Fatalf("%+v", u)
 	}
 }
 

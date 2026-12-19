@@ -314,28 +314,56 @@ func (d *DB) activeMoves(runID string) ([]ActiveMove, error) {
 		FROM active_moves WHERE run_id = ? ORDER BY ts ASC, op ASC`, runID)
 }
 
-// UsageNow is the latest recorded state of every tier.
+// UsageNow is the latest recorded state of every tier, and the latest projection, if any.
 type UsageNow struct {
-	TS    *time.Time      `json:"ts"`
-	Stale bool            `json:"stale"`
-	Tiers []tierstat.Tier `json:"tiers"`
+	TS         *time.Time      `json:"ts"`
+	Stale      bool            `json:"stale"`
+	Tiers      []tierstat.Tier `json:"tiers"`
+	Projection *Projection     `json:"projection"`
 }
 
-// usageStaleAfter allows a few missed 5-minute ticks. A hung mount keeps the collector from running again.
-const usageStaleAfter = 16 * time.Minute
+// Projection is where each tier ends up once every pending move is done.
+type Projection struct {
+	events.TierProjection
+	Stale bool `json:"stale"`
+}
+
+const (
+	// usageStaleAfter allows a few missed 5-minute ticks. A hung mount keeps the collector from running again.
+	usageStaleAfter = 16 * time.Minute
+	// projectionStaleAfter allows for an hour between projections, a slow plan, and a skipped one while the mover runs.
+	projectionStaleAfter = 4 * time.Hour
+)
 
 func (d *DB) Usage(now time.Time) (*UsageNow, error) {
 	u, err := d.lastUsage()
 	if err != nil {
 		return nil, err
 	}
-	if u == nil {
-		return &UsageNow{Stale: true, Tiers: []tierstat.Tier{}}, nil
+	out := &UsageNow{Stale: true, Tiers: []tierstat.Tier{}}
+	if u != nil {
+		out.TS, out.Stale = &u.TS, now.Sub(u.TS) > usageStaleAfter
+		if u.Tiers != nil {
+			out.Tiers = u.Tiers
+		}
 	}
-	if u.Tiers == nil {
-		u.Tiers = []tierstat.Tier{}
+	var s string
+	switch err := d.r.QueryRow("SELECT value FROM meta WHERE key = 'projection'").Scan(&s); err {
+	case nil:
+		p := &Projection{}
+		if err := json.Unmarshal([]byte(s), &p.TierProjection); err != nil {
+			return nil, err
+		}
+		if p.Tiers == nil {
+			p.Tiers = []events.ProjectedTier{}
+		}
+		p.Stale = now.Sub(p.TS) > projectionStaleAfter
+		out.Projection = p
+	case sql.ErrNoRows:
+	default:
+		return nil, err
 	}
-	return &UsageNow{TS: &u.TS, Stale: now.Sub(u.TS) > usageStaleAfter, Tiers: u.Tiers}, nil
+	return out, nil
 }
 
 type UsageDay struct {

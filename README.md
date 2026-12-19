@@ -144,12 +144,19 @@ With `events.dir` set, g33k-storage appends one JSON object per line to `YYYY-MM
 | `move`, `move_failed`, `move_skipped` | One per move: cause, reason, rule, tiers and their ranks, size, paths, duration, error |
 | `unit_result` | systemd's verdict on the service, for failed starts and kills |
 | `tier_usage` | State and usage of every tier, from `g33k-events-usage.timer` |
+| `tier_projection` | Usage of every tier once all pending moves are done, from `g33k-storage events projection` (see below) |
 
 - Create the directory once, e.g. `install -d -m 2750 -g <reader group> <dir>`. It is never created automatically, so an unmounted filesystem cannot redirect events elsewhere.
 - `(run_id, seq)` is unique, so files can be re-read safely. Skip blank and malformed lines, and ignore a last line without a newline until it is complete.
 - Hardlinked names move together and share one event. A path that is not valid UTF-8 is `{"b64": "..."}` instead of a string.
 - Recording is best effort: errors are logged once and never affect a move or the exit code. Events are not fsynced.
 - Never test or take `lock_path` from a reader: it can make a starting run fail.
+
+`g33k-storage events projection` plans the whole backlog, ignoring `max_bytes_per_run` and
+`max_recall_files_per_run`, and records each tier's usage at plan time, projected usage, and bytes in and out. It takes
+the same tier filter flags as `run`, and applies holds the same way. Planning scans every tier, so run it from a timer
+that waits for the previous projection to finish (`OnUnitInactiveSec`), not every few minutes, and skip it while the
+mover runs. The projection is a single pass: heat keeps changing, and files written later are not in it.
 
 ### Statistics daemon
 
@@ -166,7 +173,7 @@ g33k-statsd serve --events <dir> --db <dir>/stats.db --timezone Europe/London
 | `/api/v1/daily` | Totals by day, outcome and direction | same |
 | `/api/v1/moves` | Single moves, newest first | `outcome`, `kind`, `direction`, `src`, `dst`, `tier`, `run`, `from`, `to`, `limit`, `before` |
 | `/api/v1/runs` | Runs and failed starts, newest first, with progress of a running one | `limit`, `before` |
-| `/api/v1/usage`, `/api/v1/usage/daily` | Tiers now with `available_bytes` (what the mover may still place there) and its limit, and tiers at the end of each day | `from`, `to` (daily only) |
+| `/api/v1/usage`, `/api/v1/usage/daily` | Tiers now with `available_bytes` (what the mover may still place there) and its limit, the latest `projection` (stale after 4 hours), and tiers at the end of each day | `from`, `to` (daily only) |
 | `/api/v1/status`, `/healthz` | State of the daemon itself | |
 
 - **It has no access control and shows file names.** It listens on loopback by default; put it behind an authenticating proxy. If it can also be reached directly, pass `--hosts`, so that no website can read it through a visitor's browser.
