@@ -64,6 +64,10 @@ func main() {
 		runSyncCritical(args)
 	case "boost":
 		runBoost(args)
+	case "hold":
+		runHold(args)
+	case "release":
+		runRelease(args)
 	case "bees-guard":
 		runBeesGuard(args)
 	case "db":
@@ -100,6 +104,7 @@ Commands:
   boost            Manually boost heat score of a relative path to queue promotion
   db               State DB: 'restore', 'snapshot', 'check' or 'init' (tmpfs-backed DB)
   events           Record 'usage' or a service's 'unit-result' in the events directory
+  hold             Stop moves into a tier for a while ('hold ssdpool --for 12h'); 'hold list', 'release'
   bees-guard       Verify Btrfs unallocated space (> min_unallocated_pct) and gate beesd
 `)
 }
@@ -644,7 +649,9 @@ type targetFilterFlags struct {
 	includeTiers stringSliceFlag
 	excludeTiers stringSliceFlag
 	targetTiers  stringSliceFlag
+	skipTargets  stringSliceFlag
 	recallTiers  stringSliceFlag
+	ignoreHolds  *bool
 }
 
 func registerTargetFilterFlags(fs *flag.FlagSet) *targetFilterFlags {
@@ -653,6 +660,8 @@ func registerTargetFilterFlags(fs *flag.FlagSet) *targetFilterFlags {
 	fs.Var(&f.includeTiers, "include-tiers", "Comma-separated tier IDs or ranks to include in run (repeatable)")
 	fs.Var(&f.excludeTiers, "exclude-tiers", "Comma-separated tier IDs or ranks to exclude from run (repeatable)")
 	fs.Var(&f.targetTiers, "target-tiers", "Comma-separated destination tier IDs or ranks allowed to receive moves (repeatable)")
+	fs.Var(&f.skipTargets, "skip-target-tiers", "Comma-separated tier IDs or ranks never to move files into; still scanned and drained as a source (repeatable)")
+	f.ignoreHolds = fs.Bool("ignore-holds", false, "Ignore holds set with 'g33k-storage hold' for this invocation")
 	fs.Var(&f.recallTiers, "recall-small-files", "Comma-separated tier IDs or ranks to enable recall_small_files on for this invocation (repeatable)")
 	return f
 }
@@ -661,7 +670,15 @@ func (f *targetFilterFlags) parse(cfg *config.Config) (planner.TargetFilter, err
 	if err := planner.EnableRecall(cfg, f.recallTiers); err != nil {
 		return planner.TargetFilter{}, err
 	}
-	return planner.ParseTargetFilter(cfg, *f.maxTier, f.includeTiers, f.excludeTiers, f.targetTiers)
+	skip := append([]string(nil), f.skipTargets...)
+	if !*f.ignoreHolds {
+		held, err := heldTierIDs(cfg, time.Now())
+		if err != nil {
+			return planner.TargetFilter{}, err
+		}
+		skip = append(skip, held...)
+	}
+	return planner.ParseTargetFilter(cfg, *f.maxTier, f.includeTiers, f.excludeTiers, f.targetTiers, skip)
 }
 
 func openStoreReadOptional(cfg *config.Config) (*store.Store, error) {

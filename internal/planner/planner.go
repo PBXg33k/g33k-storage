@@ -111,15 +111,20 @@ type Plan struct {
 //     bypassed (never inspected, scanned, swept for temp files, read from, or written to).
 //   - TargetTiers further restricts which active writable tiers may be chosen as move destinations (`dst_tier`),
 //     while keeping other active tiers eligible as move sources.
+//   - SkipTargetTiers is the opposite: these tiers are never chosen as a destination (no promotion, demotion,
+//     policy move or recall into them), but are still scanned and can still be drained as a source. A move
+//     that would have landed there goes to the next allowed rank instead.
 type TargetFilter struct {
-	MaxTierRank  *int     `json:"max_tier_rank,omitempty"`
-	IncludeTiers []string `json:"include_tiers,omitempty"`
-	ExcludeTiers []string `json:"exclude_tiers,omitempty"`
-	TargetTiers  []string `json:"target_tiers,omitempty"`
+	MaxTierRank     *int     `json:"max_tier_rank,omitempty"`
+	IncludeTiers    []string `json:"include_tiers,omitempty"`
+	ExcludeTiers    []string `json:"exclude_tiers,omitempty"`
+	TargetTiers     []string `json:"target_tiers,omitempty"`
+	SkipTargetTiers []string `json:"skip_target_tiers,omitempty"`
 }
 
 func (f TargetFilter) IsZero() bool {
-	return f.MaxTierRank == nil && len(f.IncludeTiers) == 0 && len(f.ExcludeTiers) == 0 && len(f.TargetTiers) == 0
+	return f.MaxTierRank == nil && len(f.IncludeTiers) == 0 && len(f.ExcludeTiers) == 0 &&
+		len(f.TargetTiers) == 0 && len(f.SkipTargetTiers) == 0
 }
 
 func (f TargetFilter) AllowsActiveTier(t config.TierConfig) bool {
@@ -140,6 +145,9 @@ func (f TargetFilter) AllowsTargetTier(t config.TierConfig) bool {
 		return false
 	}
 	if len(f.TargetTiers) > 0 && !containsStr(f.TargetTiers, t.ID) {
+		return false
+	}
+	if containsStr(f.SkipTargetTiers, t.ID) {
 		return false
 	}
 	return true
@@ -179,6 +187,9 @@ func (f TargetFilter) String() string {
 	if len(f.TargetTiers) > 0 {
 		parts = append(parts, fmt.Sprintf("targets=[%s]", strings.Join(f.TargetTiers, ",")))
 	}
+	if len(f.SkipTargetTiers) > 0 {
+		parts = append(parts, fmt.Sprintf("skip_targets=[%s]", strings.Join(f.SkipTargetTiers, ",")))
+	}
 	if len(parts) == 0 {
 		return "none"
 	}
@@ -189,7 +200,7 @@ func (f TargetFilter) String() string {
 func ParseTargetFilter(
 	cfg *config.Config,
 	maxTierSpec string,
-	includeSpecs, excludeSpecs, targetSpecs []string,
+	includeSpecs, excludeSpecs, targetSpecs, skipTargetSpecs []string,
 ) (TargetFilter, error) {
 	var f TargetFilter
 
@@ -226,12 +237,15 @@ func ParseTargetFilter(
 	if f.TargetTiers, err = resolveTierSpecs(cfg, "--target-tiers", targetSpecs); err != nil {
 		return TargetFilter{}, err
 	}
+	if f.SkipTargetTiers, err = resolveTierSpecs(cfg, "--skip-target-tiers", skipTargetSpecs); err != nil {
+		return TargetFilter{}, err
+	}
 
 	if !f.IsZero() {
 		if len(f.ActiveTierIDs(cfg)) == 0 {
 			return TargetFilter{}, fmt.Errorf("target filter (%s) excludes all configured tiers", f.String())
 		}
-		if len(f.TargetTiers) > 0 && len(f.AllowedTargetTierIDs(cfg)) == 0 {
+		if (len(f.TargetTiers) > 0 || len(f.SkipTargetTiers) > 0) && len(f.AllowedTargetTierIDs(cfg)) == 0 {
 			return TargetFilter{}, fmt.Errorf("target filter (%s) leaves no writable destination tiers", f.String())
 		}
 	}

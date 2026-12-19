@@ -23,13 +23,16 @@ type Config struct {
 	DatabaseMount    string                 `yaml:"database_mount,omitempty"`
 	DatabaseSnapshot DatabaseSnapshotConfig `yaml:"database_snapshot,omitempty"`
 	LockPath         string                 `yaml:"lock_path"`
-	Events           EventsConfig           `yaml:"events,omitempty"`
-	MergerFS         MergerFSConfig         `yaml:"mergerfs"`
-	CriticalSync     CriticalSyncConfig     `yaml:"critical_sync"`
-	Tiers            []TierConfig           `yaml:"tiers"`
-	Rules            []PathRule             `yaml:"rules"`
-	Heat             HeatConfig             `yaml:"heat"`
-	Mover            MoverConfig            `yaml:"mover"`
+	// TargetHoldsPath is the file 'g33k-storage hold' writes: tiers that plan/run must not move files into
+	// until the hold expires or is released.
+	TargetHoldsPath string             `yaml:"target_holds_path,omitempty"`
+	Events          EventsConfig       `yaml:"events,omitempty"`
+	MergerFS        MergerFSConfig     `yaml:"mergerfs"`
+	CriticalSync    CriticalSyncConfig `yaml:"critical_sync"`
+	Tiers           []TierConfig       `yaml:"tiers"`
+	Rules           []PathRule         `yaml:"rules"`
+	Heat            HeatConfig         `yaml:"heat"`
+	Mover           MoverConfig        `yaml:"mover"`
 }
 
 // EventsConfig enables recording moves, runs and tier usage as NDJSON files (package events).
@@ -240,6 +243,10 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.LockPath == "" {
 		c.LockPath = "/run/g33k-storage/mover.lock"
 	}
+	if c.TargetHoldsPath == "" {
+		c.TargetHoldsPath = "/var/lib/g33k-storage/target-holds.json"
+	}
+	c.TargetHoldsPath = filepath.Clean(c.TargetHoldsPath)
 	if c.Events.RetentionDays < 0 {
 		return fmt.Errorf("invalid events.retention_days %d (must be >= 0)", c.Events.RetentionDays)
 	}
