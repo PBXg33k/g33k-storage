@@ -50,6 +50,13 @@ button { cursor: pointer; }
 .meter:has(> s) { margin-top: 18px; }
 .sub.proj { color: var(--ink2); } .sub.proj.stale { color: var(--muted); } .meter > s.stale { --proj: var(--muted); opacity: .7; }
 .meter > s.reached { --proj: var(--good); } .sub.proj.reached { color: var(--good); }
+section:has(> #tiers) { position: relative; }
+svg.flows { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; z-index: 1; }
+.flow .track { fill: none; stroke: var(--c); stroke-width: 2; stroke-opacity: .45; stroke-linecap: round; }
+.flow .head { fill: var(--c); }
+.flow .dot { fill: var(--c); stroke: var(--surface); stroke-width: 1.5; }
+.flow text { fill: var(--ink); font-size: 12px; font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; }
+@media (prefers-reduced-motion: reduce) { .flow .track { stroke-opacity: .8; stroke-dasharray: 5 5; } }
 .badge { display: inline-flex; align-items: baseline; gap: 5px; white-space: nowrap; font-size: 13px; color: var(--ink2); }
 .badge::before { content: attr(data-icon); font-weight: 700; }
 .badge.good::before { color: var(--good); } .badge.warning::before { color: var(--ink); background: var(--warning); color: #0b0b0b; border-radius: 4px; padding: 0 5px; }

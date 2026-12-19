@@ -106,10 +106,11 @@ function projection(proj, t) {
 }
 function tierCard(t, proj) {
   const card = el('div', { class: 'card' }, el('div', { class: 'row' }, el('span', { class: 'name' }, t.id), stateBadge(TIER_STATES, t.state)));
-  if (t.error) { card.append(el('p', { class: 'err' }, t.error)); return card; }
+  if (t.error) { card.dataset.tier = t.id; card.append(el('p', { class: 'err' }, t.error)); return card; }
   const pct = t.total_bytes ? (t.used_bytes / t.total_bytes) * 100 : 0;
   const marks = t.read_only ? [] : [t.low_watermark_pct, t.high_watermark_pct].filter((p) => p > 0 && p < 100);
   const pr = projection(proj, t), bar = meter(`${pct.toFixed(1)}% used${pr ? `, ${pr.text}` : ''}`, pct, marks);
+  bar.dataset.tier = t.id;
   if (pr) {
     const m = el('s', { class: pr.cls, title: pr.tip }, '▼');
     m.style.left = `${Math.min(100, Math.max(0, pr.pct))}%`;
@@ -128,7 +129,7 @@ function groupCard(g, tiers) {
     el('div', { class: 'row' }, el('span', { class: 'name' }, g.name), el('span', { class: 'sub' }, `${count(tiers.length, 'volume')}, shared capacity`)),
     el('div', { class: 'value' }, bytes(known.reduce((s, t) => s + t.used_bytes, 0))),
     known.length < tiers.length && el('p', { class: 'sub' }, 'Incomplete: not every volume answered'),
-    tiers.map((t) => el('div', { class: 'row sub' }, el('span', {}, t.id + (t.read_only ? ' (read-only)' : '')),
+    tiers.map((t) => el('div', { class: 'row sub', 'data-tier': t.id }, el('span', {}, t.id + (t.read_only ? ' (read-only)' : '')),
       el('span', {}, t.error ? stateBadge(TIER_STATES, t.state) : bytes(t.used_bytes)))));
 }
 
@@ -194,6 +195,61 @@ function showTiers(u) {
   showFree(u);
   $('#tiers-note').textContent = !u.ts ? 'No usage has been recorded yet.' : u.stale ? `⚠ Outdated: last recorded ${when(u.ts)}. A mount may not be answering.` : `Recorded ${when(u.ts)}. Marks show the low and high watermarks${u.projection ? ', ▼ the usage once every planned move is done' : ''}.`;
 }
+
+// ---- moves in flight: an arrow from tier to tier for every pair copying right now. Decoration only.
+let flowPairs = [], flowSig = '';
+function flows(moves = null) {
+  if (moves) {
+    const pairs = new Map();
+    for (const m of moves) {
+      const k = `${m.src}>${m.dst}`, p = pairs.get(k) || { src: m.src, dst: m.dst, dir: m.direction, n: 0, bytes: 0 };
+      p.n++; p.bytes += m.size;
+      pairs.set(k, p);
+    }
+    flowPairs = [...pairs.values()];
+  }
+  const sec = $('#tiers').parentElement, box = sec.getBoundingClientRect();
+  const anchor = (id) => $('#tiers').querySelector(`[data-tier="${CSS.escape(id)}"]`);
+  const lines = [];
+  for (const p of flowPairs) {
+    const ea = anchor(p.src), eb = anchor(p.dst);
+    if (!ea || !eb || ea.closest('.card') === eb.closest('.card')) continue;
+    const at = (e) => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2 - box.left, r.top + r.height / 2 - box.top].map(Math.round); };
+    lines.push({ ...p, a: at(ea), b: at(eb) });
+  }
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // Same picture: leave it alone, so the animation does not jump back on every refresh.
+  const sig = JSON.stringify([still, lines.map((l) => [l.dir, l.n, l.a, l.b])]);
+  if (sig === flowSig) return;
+  flowSig = sig;
+  let layer = sec.querySelector(':scope > svg.flows');
+  if (!lines.length) { layer?.remove(); return; }
+  if (!layer) { layer = svg('svg', { class: 'flows', 'aria-hidden': 'true' }); sec.append(layer); }
+  layer.replaceChildren(...lines.map(({ a, b, n, dir, src, dst, bytes: size }) => {
+    const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy) || 1, bend = Math.min(90, Math.max(28, len * .22));
+    // Bend to the left of travel, so two opposite flows between the same tiers do not overlap.
+    const c = [(a[0] + b[0]) / 2 + (dy / len) * bend, (a[1] + b[1]) / 2 - (dx / len) * bend];
+    const d = `M${a}Q${c} ${b}`, g = svg('g', { class: `flow ${DIRS[dir] ? dir : 'unknown'}` });
+    g.append(svg('title', {}, `${src} → ${dst}: ${count(n, 'move')}, ${bytes(size)}`), svg('path', { class: 'track', d }));
+    const ang = Math.atan2(b[1] - c[1], b[0] - c[0]), head = (r, t) => [b[0] - 11 * Math.cos(ang + t) * r, b[1] - 11 * Math.sin(ang + t) * r].map((v) => v.toFixed(1));
+    g.append(svg('path', { class: 'head', d: `M${b}L${head(1, .45)}L${head(.6, 0)}L${head(1, -.45)}Z` }));
+    if (!still) {
+      const k = Math.min(6, 2 + n), dur = Math.min(3, Math.max(1.2, len / 140));
+      for (let i = 0; i < k; i++) {
+        const begin = `${(-i * dur / k).toFixed(2)}s`;
+        g.append(svg('circle', { class: 'dot', r: 3.5 },
+          svg('animateMotion', { path: d, dur: `${dur}s`, begin, repeatCount: 'indefinite' }),
+          svg('animate', { attributeName: 'opacity', values: '0;1;1;0', keyTimes: '0;.15;.8;1', dur: `${dur}s`, begin, repeatCount: 'indefinite' })));
+      }
+    }
+    if (n > 1) {
+      const mid = [.25 * a[0] + .5 * c[0] + .25 * b[0], .25 * a[1] + .5 * c[1] + .25 * b[1]];
+      g.append(svg('text', { x: mid[0], y: mid[1] + 4, 'text-anchor': 'middle' }, `×${n}`));
+    }
+    return g;
+  }));
+}
+new ResizeObserver(() => flows()).observe($('#tiers'));
 
 // ---- runs
 function activeItem(m) {
@@ -437,6 +493,7 @@ async function loadNow() {
   replace($('#health'), status.ok ? badge('good', '✓', `Up to date, ${when(status.last_scan)}`) : badge('critical', '×', `Not reading events: ${status.ingest_error || 'starting'}`));
   $('#foot').textContent = [`Days and times: ${zone}`, since && `recorded since ${when(since)}`, status.bad_lines && `${count(status.bad_lines, 'unreadable line')} skipped`, status.prune_error && `clean-up failed: ${status.prune_error}`].filter(Boolean).join(' · ');
   showTiers(usage); showRuns(runs);
+  flows(runs.runs.find((r) => r.status === 'running')?.active_moves || []);
 }
 function options(sel, values) {
   const keep = sel.value;
