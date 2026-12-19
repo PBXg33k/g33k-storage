@@ -192,41 +192,58 @@ func (d *DB) Moves(f MovesFilter) ([]MoveRecord, error) {
 		duration_ms, error, rescue, approx FROM moves`+w.String()+" ORDER BY ts DESC, id DESC LIMIT ?", w.args...)
 }
 
+type ActiveMove struct {
+	Op        int       `json:"op"`
+	Started   time.Time `json:"started"`
+	Kind      string    `json:"kind"`
+	Src       string    `json:"src"`
+	SrcRank   int       `json:"src_rank"`
+	Dst       string    `json:"dst"`
+	DstRank   int       `json:"dst_rank"`
+	Direction string    `json:"direction"`
+	Size      int64     `json:"size"`
+	Paths     []string  `json:"paths"`
+	PathCount int       `json:"path_count"`
+	Rescue    bool      `json:"rescue,omitempty"`
+}
+
 type RunRecord struct {
-	RunID         string     `json:"run_id"`
-	Started       time.Time  `json:"started"`
-	Ended         *time.Time `json:"ended,omitempty"`
-	Trigger       string     `json:"trigger,omitempty"`
-	Filter        string     `json:"filter,omitempty"`
-	Status        string     `json:"status"` // also running, interrupted, start_failed
-	Stage         string     `json:"stage,omitempty"`
-	Error         string     `json:"error,omitempty"`
-	ExitCode      *int       `json:"exit_code,omitempty"`
-	PlannedMoves  *int64     `json:"planned_moves,omitempty"`
-	PlannedBytes  *int64     `json:"planned_bytes,omitempty"`
-	PlanMS        *int64     `json:"plan_ms,omitempty"`
-	DegradedTiers []string   `json:"degraded_tiers"`
-	Attempted     int64      `json:"attempted"`
-	Succeeded     int64      `json:"succeeded"`
-	SkippedOpen   int64      `json:"skipped_open"`
-	SkippedOther  int64      `json:"skipped_other"`
-	Failed        int64      `json:"failed"`
-	BytesMoved    int64      `json:"bytes_moved"`
-	DurationMS    *int64     `json:"duration_ms,omitempty"`
-	ServiceResult string     `json:"service_result,omitempty"` // systemd's, which covers the whole unit
-	ServiceExit   string     `json:"service_exit,omitempty"`
+	RunID           string       `json:"run_id"`
+	Started         time.Time    `json:"started"`
+	Ended           *time.Time   `json:"ended,omitempty"`
+	Trigger         string       `json:"trigger,omitempty"`
+	Filter          string       `json:"filter,omitempty"`
+	Status          string       `json:"status"` // also running, interrupted, start_failed
+	Stage           string       `json:"stage,omitempty"`
+	Error           string       `json:"error,omitempty"`
+	ExitCode        *int         `json:"exit_code,omitempty"`
+	PlannedMoves    *int64       `json:"planned_moves,omitempty"`
+	PlannedBytes    *int64       `json:"planned_bytes,omitempty"`
+	PlanMS          *int64       `json:"plan_ms,omitempty"`
+	DegradedTiers   []string     `json:"degraded_tiers"`
+	Attempted       int64        `json:"attempted"`
+	Succeeded       int64        `json:"succeeded"`
+	SkippedOpen     int64        `json:"skipped_open"`
+	SkippedOther    int64        `json:"skipped_other"`
+	Failed          int64        `json:"failed"`
+	BytesMoved      int64        `json:"bytes_moved"`
+	PeakConcurrency int          `json:"peak_concurrency,omitempty"`
+	ActiveMoves     []ActiveMove `json:"active_moves,omitempty"`
+	DurationMS      *int64       `json:"duration_ms,omitempty"`
+	ServiceResult   string       `json:"service_result,omitempty"` // systemd's, which covers the whole unit
+	ServiceExit     string       `json:"service_exit,omitempty"`
 }
 
 // Runs returns runs, newest first. A service start that failed before its run began is one too. Counters
 // of a run without an end come from its moves.
 func (d *DB) Runs(before int64, limit int) ([]RunRecord, error) {
-	return query(d.r, func(r *sql.Rows) (rec RunRecord, err error) {
+	recs, err := query(d.r, func(r *sql.Rows) (rec RunRecord, err error) {
 		var started int64
 		var ended sql.NullInt64
 		var degraded string
 		if err = r.Scan(&rec.RunID, &started, &ended, &rec.Trigger, &rec.Filter, &rec.Status, &rec.Stage, &rec.Error, &rec.ExitCode,
 			&rec.PlannedMoves, &rec.PlannedBytes, &rec.PlanMS, &degraded, &rec.Attempted, &rec.Succeeded, &rec.SkippedOpen,
-			&rec.SkippedOther, &rec.Failed, &rec.BytesMoved, &rec.DurationMS, &rec.ServiceResult, &rec.ServiceExit); err != nil {
+			&rec.SkippedOther, &rec.Failed, &rec.BytesMoved, &rec.PeakConcurrency, &rec.DurationMS, &rec.ServiceResult, &rec.ServiceExit); err != nil {
 			return
 		}
 		rec.Started = time.UnixMilli(started).UTC()
@@ -239,10 +256,10 @@ func (d *DB) Runs(before int64, limit int) ([]RunRecord, error) {
 	}, `
 WITH r AS (
 	SELECT run_id, started, ended, trigger, filter, status, stage, error, exit_code, planned_moves, planned_bytes, plan_ms, degraded,
-		attempted, succeeded, skipped_open, skipped_other, failed, bytes_moved, duration_ms, invocation_id
+		attempted, succeeded, skipped_open, skipped_other, failed, bytes_moved, peak_concurrency, duration_ms, invocation_id
 	FROM runs
 	UNION ALL
-	SELECT run_id, ts, ts, 'service', '', 'start_failed', '', '', NULL, NULL, NULL, NULL, '[]', 0, 0, 0, 0, 0, 0, NULL, invocation_id
+	SELECT run_id, ts, ts, 'service', '', 'start_failed', '', '', NULL, NULL, NULL, NULL, '[]', 0, 0, 0, 0, 0, 0, 0, NULL, invocation_id
 	FROM unit_results u
 	WHERE service_result <> 'success' AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.invocation_id = u.invocation_id AND u.invocation_id <> '')
 ), p AS (
@@ -256,35 +273,97 @@ WITH r AS (
 SELECT p.run_id, p.started, p.ended, p.trigger, p.filter, p.status, p.stage, p.error, p.exit_code, p.planned_moves, p.planned_bytes,
 	p.plan_ms, p.degraded, COALESCE(m.attempted, p.attempted), COALESCE(m.succeeded, p.succeeded),
 	COALESCE(m.skipped_open, p.skipped_open), COALESCE(m.skipped_other, p.skipped_other), COALESCE(m.failed, p.failed),
-	COALESCE(m.bytes_moved, p.bytes_moved), p.duration_ms,
+	COALESCE(m.bytes_moved, p.bytes_moved), p.peak_concurrency, p.duration_ms,
 	COALESCE(u.service_result, ''), COALESCE(u.exit_code || '/' || u.exit_status, '')
 FROM p LEFT JOIN m ON m.run_id = p.run_id
 LEFT JOIN unit_results u ON u.rowid = (SELECT MAX(rowid) FROM unit_results WHERE invocation_id = p.invocation_id AND p.invocation_id <> '')
 ORDER BY p.started DESC, p.run_id`, before, limit)
+	if err != nil {
+		return nil, err
+	}
+	for i := range recs {
+		if recs[i].Status == "running" && recs[i].Ended == nil {
+			active, err := d.activeMoves(recs[i].RunID)
+			if err != nil {
+				return nil, err
+			}
+			recs[i].ActiveMoves = active
+		}
+	}
+	return recs, nil
 }
 
-// UsageNow is the latest recorded state of every tier.
+func (d *DB) activeMoves(runID string) ([]ActiveMove, error) {
+	return query(d.r, func(r *sql.Rows) (m ActiveMove, err error) {
+		var ts int64
+		var paths string
+		if err = r.Scan(&m.Op, &ts, &m.Kind, &m.Src, &m.SrcRank, &m.Dst, &m.DstRank, &m.Direction, &m.Size, &paths, &m.PathCount, &m.Rescue); err != nil {
+			return
+		}
+		m.Started = time.UnixMilli(ts).UTC()
+		var ps []events.Path
+		if err = json.Unmarshal([]byte(paths), &ps); err != nil {
+			return
+		}
+		m.Paths = []string{}
+		for _, p := range ps[:min(len(ps), maxPaths)] {
+			m.Paths = append(m.Paths, strings.ToValidUTF8(string(p), "\ufffd"))
+		}
+		return
+	}, `SELECT op, ts, kind, src, src_rank, dst, dst_rank, direction, size, paths, path_count, rescue
+		FROM active_moves WHERE run_id = ? ORDER BY ts ASC, op ASC`, runID)
+}
+
+// UsageNow is the latest recorded state of every tier, and the latest projection, if any.
 type UsageNow struct {
-	TS    *time.Time      `json:"ts"`
-	Stale bool            `json:"stale"`
-	Tiers []tierstat.Tier `json:"tiers"`
+	TS         *time.Time      `json:"ts"`
+	Stale      bool            `json:"stale"`
+	Tiers      []tierstat.Tier `json:"tiers"`
+	Projection *Projection     `json:"projection"`
 }
 
-// usageStaleAfter allows a few missed 5-minute ticks. A hung mount keeps the collector from running again.
-const usageStaleAfter = 16 * time.Minute
+// Projection is where each tier ends up once every pending move is done.
+type Projection struct {
+	events.TierProjection
+	Stale bool `json:"stale"`
+}
+
+const (
+	// usageStaleAfter allows a few missed 5-minute ticks. A hung mount keeps the collector from running again.
+	usageStaleAfter = 16 * time.Minute
+	// projectionStaleAfter allows for an hour between projections, a slow plan, and a skipped one while the mover runs.
+	projectionStaleAfter = 4 * time.Hour
+)
 
 func (d *DB) Usage(now time.Time) (*UsageNow, error) {
 	u, err := d.lastUsage()
 	if err != nil {
 		return nil, err
 	}
-	if u == nil {
-		return &UsageNow{Stale: true, Tiers: []tierstat.Tier{}}, nil
+	out := &UsageNow{Stale: true, Tiers: []tierstat.Tier{}}
+	if u != nil {
+		out.TS, out.Stale = &u.TS, now.Sub(u.TS) > usageStaleAfter
+		if u.Tiers != nil {
+			out.Tiers = u.Tiers
+		}
 	}
-	if u.Tiers == nil {
-		u.Tiers = []tierstat.Tier{}
+	var s string
+	switch err := d.r.QueryRow("SELECT value FROM meta WHERE key = 'projection'").Scan(&s); err {
+	case nil:
+		p := &Projection{}
+		if err := json.Unmarshal([]byte(s), &p.TierProjection); err != nil {
+			return nil, err
+		}
+		if p.Tiers == nil {
+			p.Tiers = []events.ProjectedTier{}
+		}
+		p.Stale = now.Sub(p.TS) > projectionStaleAfter
+		out.Projection = p
+	case sql.ErrNoRows:
+	default:
+		return nil, err
 	}
-	return &UsageNow{TS: &u.TS, Stale: now.Sub(u.TS) > usageStaleAfter, Tiers: u.Tiers}, nil
+	return out, nil
 }
 
 type UsageDay struct {

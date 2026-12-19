@@ -526,6 +526,30 @@ func TestAPI(t *testing.T) {
 	}
 }
 
+func TestProjection(t *testing.T) {
+	d, f := newDB(t), newFeed(t)
+	if u, err := d.Usage(base); err != nil || u.Projection != nil {
+		t.Fatal(u, err)
+	}
+	tier := func(projected uint64) []events.ProjectedTier {
+		return []events.ProjectedTier{{ID: "t0", TotalBytes: 100, UsedBytes: 80, ProjectedBytes: projected, OutBytes: 80 - projected, MovesOut: 1}}
+	}
+	f.add("P2", "tier_projection", 60, events.TierProjection{Moves: 1, Bytes: 30, Tiers: tier(50)})
+	f.add("P1", "tier_projection", 0, events.TierProjection{Moves: 1, Bytes: 20, Tiers: tier(60)}) // older, read later
+	scan(t, d, f)
+	u, err := d.Usage(base.Add(2 * time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := u.Projection
+	if p == nil || p.Stale || p.Bytes != 30 || len(p.Tiers) != 1 || p.Tiers[0].ProjectedBytes != 50 || !p.TS.Equal(base.Add(time.Hour)) {
+		t.Fatalf("%+v", p)
+	}
+	if u, _ := d.Usage(base.Add(6 * time.Hour)); !u.Projection.Stale {
+		t.Fatal("not stale")
+	}
+}
+
 // The reader must understand exactly what the emitter writes.
 func TestRealEmitter(t *testing.T) {
 	d := newDB(t)
@@ -537,6 +561,7 @@ func TestRealEmitter(t *testing.T) {
 	e.Emit(&m)
 	e.Emit(&events.RunEnd{Status: events.StatusOK, Attempted: 1, Succeeded: 1, BytesMoved: 4})
 	e.Emit(&events.TierUsage{Tiers: []tierstat.Tier{{ID: "t0", UsedBytes: 3}}})
+	e.Emit(&events.TierProjection{Tiers: []events.ProjectedTier{{ID: "t0", ProjectedBytes: 2}}})
 	if err := d.Scan(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -547,6 +572,9 @@ func TestRealEmitter(t *testing.T) {
 	ms, _ := d.Moves(MovesFilter{Limit: 5})
 	if len(rs) != 1 || rs[0].Status != "ok" || len(ms) != 1 || ms[0].Paths[1] != "bad�" {
 		t.Fatalf("%+v %+v", rs, ms)
+	}
+	if u, _ := d.Usage(time.Now()); u.Projection == nil || u.Projection.Tiers[0].ProjectedBytes != 2 {
+		t.Fatalf("%+v", u)
 	}
 }
 
@@ -596,5 +624,107 @@ func TestHostCheck(t *testing.T) {
 		if w.Code != want {
 			t.Fatal(host, w.Code)
 		}
+	}
+}
+
+func TestSchemaV1MigrationAndLiveActiveMoves(t *testing.T) {
+	// 1. Build a real schema-v1 SQLite database (without peak_concurrency, moves.op, or active_moves) and upgrade it via Open.
+	dbPath := filepath.Join(t.TempDir(), "v1-stats.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1DDL := `
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+INSERT INTO meta VALUES ('timezone', 'Europe/Amsterdam');
+CREATE TABLE files (name TEXT PRIMARY KEY, inode INTEGER NOT NULL, offset INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE runs (
+	run_id TEXT PRIMARY KEY, started INTEGER NOT NULL, ended INTEGER, trigger TEXT NOT NULL DEFAULT '',
+	invocation_id TEXT NOT NULL DEFAULT '', filter TEXT NOT NULL DEFAULT '', planned_moves INTEGER,
+	planned_bytes INTEGER, plan_ms INTEGER, degraded TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL,
+	stage TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', exit_code INTEGER,
+	attempted INTEGER NOT NULL DEFAULT 0, succeeded INTEGER NOT NULL DEFAULT 0, skipped_open INTEGER NOT NULL DEFAULT 0,
+	skipped_other INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, bytes_moved INTEGER NOT NULL DEFAULT 0,
+	duration_ms INTEGER
+);
+INSERT INTO runs (run_id, started, ended, status, attempted, succeeded, bytes_moved, duration_ms)
+VALUES ('OLD', 1764496800000, 1764496860000, 'ok', 1, 1, 42, 60000);
+CREATE TABLE unit_results (
+	run_id TEXT NOT NULL, seq INTEGER NOT NULL, ts INTEGER NOT NULL, invocation_id TEXT NOT NULL,
+	service_result TEXT NOT NULL, exit_code TEXT NOT NULL, exit_status TEXT NOT NULL, UNIQUE (run_id, seq)
+);
+CREATE TABLE moves (
+	id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, seq INTEGER NOT NULL, ts INTEGER NOT NULL, day TEXT NOT NULL,
+	outcome TEXT NOT NULL, skip TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT NOT NULL, rule TEXT NOT NULL,
+	src TEXT NOT NULL, src_rank INTEGER NOT NULL, dst TEXT NOT NULL, dst_rank INTEGER NOT NULL, direction TEXT NOT NULL,
+	size INTEGER NOT NULL, paths TEXT NOT NULL, path_count INTEGER NOT NULL, duration_ms INTEGER,
+	error TEXT NOT NULL, rescue INTEGER NOT NULL, approx INTEGER NOT NULL, UNIQUE (run_id, seq)
+);
+INSERT INTO moves (run_id, seq, ts, day, outcome, skip, kind, reason, rule, src, src_rank, dst, dst_rank, direction, size, paths, path_count, error, rescue, approx)
+VALUES ('OLD', 1, 1764496830000, '2026-11-30', 'moved', '', 'demote', 'wm', 'r', 'nvme', 0, 't7-pool', 2, 'down', 42, '["old.mkv"]', 1, '', 0, 0);
+CREATE TABLE daily (
+	day TEXT NOT NULL, outcome TEXT NOT NULL, skip TEXT NOT NULL, kind TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL,
+	direction TEXT NOT NULL, approx INTEGER NOT NULL, moves INTEGER NOT NULL, names INTEGER NOT NULL, bytes INTEGER NOT NULL,
+	PRIMARY KEY (day, outcome, skip, kind, src, dst, direction, approx)
+) WITHOUT ROWID;
+CREATE TABLE usage (ts INTEGER NOT NULL, tier TEXT NOT NULL, total INTEGER NOT NULL, used INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY (tier, ts)) WITHOUT ROWID;
+CREATE TABLE usage_daily (day TEXT NOT NULL, tier TEXT NOT NULL, ts INTEGER NOT NULL, total INTEGER NOT NULL, used INTEGER NOT NULL, PRIMARY KEY (day, tier)) WITHOUT ROWID;
+PRAGMA user_version = 1;
+`
+	if _, err := rawDB.Exec(v1DDL); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d := open(t, dbPath)
+	rs, err := d.Runs(1<<62, 10)
+	if err != nil || len(rs) != 1 || rs[0].RunID != "OLD" || rs[0].PeakConcurrency != 0 {
+		t.Fatalf("upgraded v1 runs: %+v err=%v", rs, err)
+	}
+
+	// 2. Simulate a live concurrent run with 2 parallel move_start events, 1 completion, file replacement re-read, and run_end.
+	f := newFeed(t)
+	f.add("LIVE", "run_start", 10, events.RunStart{Trigger: "service", InvocationID: "inv2"})
+	f.add("LIVE", "run_planned", 11, events.RunPlanned{PlannedMoves: 2, PlannedBytes: 300})
+	m1 := move(0, 2, 100, "nvme_to_t7.mkv")
+	m1.Op = 1
+	m2 := move(1, 3, 200, "ssd_to_nfs.mkv", "bad\xff.mkv")
+	m2.Op = 2
+	f.add("LIVE", "move_start", 12, events.MoveStart{MoveInfo: m1.MoveInfo})
+	f.add("LIVE", "move_start", 12, events.MoveStart{MoveInfo: m2.MoveInfo})
+	scan(t, d, f)
+
+	rs, err = d.Runs(1<<62, 10)
+	if err != nil || rs[0].RunID != "LIVE" || rs[0].PeakConcurrency != 2 || len(rs[0].ActiveMoves) != 2 {
+		t.Fatalf("expected 2 live active moves and PeakConcurrency=2, got %+v err=%v", rs[0], err)
+	}
+	if rs[0].ActiveMoves[1].Paths[1] != "bad\ufffd.mkv" {
+		t.Fatalf("expected invalid UTF-8 sanitized in active_moves, got %+v", rs[0].ActiveMoves[1].Paths)
+	}
+
+	// Complete op 1 -> only op 2 must remain in ActiveMoves, and re-reading replaced NDJSON from offset 0 must NOT resurrect op 1!
+	f.add("LIVE", "move", 13, m1)
+	scan(t, d, f)
+	p := filepath.Join(f.dir, "2026-11-30.ndjson")
+	b, _ := os.ReadFile(p)
+	_ = os.WriteFile(p+".copy", b, 0o640)
+	_ = os.Rename(p+".copy", p)
+	scan(t, d, f)
+
+	rs, err = d.Runs(1<<62, 10)
+	if err != nil || len(rs[0].ActiveMoves) != 1 || rs[0].ActiveMoves[0].Op != 2 || rs[0].PeakConcurrency != 2 {
+		t.Fatalf("expected only op=2 active after op=1 completed and file re-read, got %+v err=%v", rs[0], err)
+	}
+
+	// Finish run -> ActiveMoves must be empty and PeakConcurrency preserved on finished run.
+	f.add("LIVE", "move", 14, m2)
+	f.add("LIVE", "run_end", 15, events.RunEnd{Status: events.StatusOK, Stage: "execute", Attempted: 2, Succeeded: 2, BytesMoved: 300, PeakConcurrency: 2, DurationMS: 180000})
+	scan(t, d, f)
+
+	rs, err = d.Runs(1<<62, 10)
+	if err != nil || rs[0].Status != "ok" || len(rs[0].ActiveMoves) != 0 || rs[0].PeakConcurrency != 2 {
+		t.Fatalf("expected finished run with 0 active moves and PeakConcurrency=2, got %+v err=%v", rs[0], err)
 	}
 }

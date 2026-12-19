@@ -67,6 +67,14 @@ CGO_ENABLED=0 go test -v ./...
 
 ---
 
+## Watermarks
+
+Each writable tier has a `high_watermark_pct`, a `low_watermark_pct` and an optional `promote_ceiling_pct`:
+
+- **Demotions** start when a tier goes over its high watermark (or under `min_free_bytes`) and move its coldest aged files down until it reaches the low watermark. A demotion may fill the slower tier up to that tier's high watermark.
+- **Moves into a faster tier** (heat promotions, recalls, upward policy moves) stop at the destination's `promote_ceiling_pct`, which defaults to its low watermark. The room between low and high stays free for new writes (MergerFS, containers) instead of being refilled by promotions. Set it up to the high watermark to fill a tier with hot files instead. Files rescued from a read-only or degraded tier may still fill to the high watermark.
+- **`mover.proactive_drain: true`** also demotes aged cold files from tiers that are between their low and high watermark, down to the low watermark. These moves only go to tiers that stay at or below their own low watermark, so a drain never starts a demotion further down, and they run last so they only use what is left of `max_bytes_per_run`. Their reason in `plan`/events starts with `proactive drain:`.
+
 ## Minimum File Size per Tier
 
 Files smaller than an object store's block size each become one small object, which makes uploads slow and deletes expensive. Set `min_file_size` on a tier to keep the mover from placing them there:
@@ -144,12 +152,19 @@ With `events.dir` set, g33k-storage appends one JSON object per line to `YYYY-MM
 | `move`, `move_failed`, `move_skipped` | One per move: cause, reason, rule, tiers and their ranks, size, paths, duration, error |
 | `unit_result` | systemd's verdict on the service, for failed starts and kills |
 | `tier_usage` | State and usage of every tier, from `g33k-events-usage.timer` |
+| `tier_projection` | Usage of every tier once all pending moves are done, from `g33k-storage events projection` (see below) |
 
 - Create the directory once, e.g. `install -d -m 2750 -g <reader group> <dir>`. It is never created automatically, so an unmounted filesystem cannot redirect events elsewhere.
 - `(run_id, seq)` is unique, so files can be re-read safely. Skip blank and malformed lines, and ignore a last line without a newline until it is complete.
 - Hardlinked names move together and share one event. A path that is not valid UTF-8 is `{"b64": "..."}` instead of a string.
 - Recording is best effort: errors are logged once and never affect a move or the exit code. Events are not fsynced.
 - Never test or take `lock_path` from a reader: it can make a starting run fail.
+
+`g33k-storage events projection` plans the whole backlog, ignoring `max_bytes_per_run` and
+`max_recall_files_per_run`, and records each tier's usage at plan time, projected usage, and bytes in and out. It takes
+the same tier filter flags as `run`, and applies holds the same way. Planning scans every tier, so run it from a timer
+that waits for the previous projection to finish (`OnUnitInactiveSec`), not every few minutes, and skip it while the
+mover runs. The projection is a single pass: heat keeps changing, and files written later are not in it.
 
 ### Statistics daemon
 
@@ -166,11 +181,12 @@ g33k-statsd serve --events <dir> --db <dir>/stats.db --timezone Europe/London
 | `/api/v1/daily` | Totals by day, outcome and direction | same |
 | `/api/v1/moves` | Single moves, newest first | `outcome`, `kind`, `direction`, `src`, `dst`, `tier`, `run`, `from`, `to`, `limit`, `before` |
 | `/api/v1/runs` | Runs and failed starts, newest first, with progress of a running one | `limit`, `before` |
-| `/api/v1/usage`, `/api/v1/usage/daily` | Tiers now, and at the end of each day | `from`, `to` (daily only) |
+| `/api/v1/usage`, `/api/v1/usage/daily` | Tiers now with `available_bytes` (what the mover may still place there) and its limit, the latest `projection` (stale after 4 hours), and tiers at the end of each day | `from`, `to` (daily only) |
 | `/api/v1/status`, `/healthz` | State of the daemon itself | |
 
 - **It has no access control and shows file names.** It listens on loopback by default; put it behind an authenticating proxy. If it can also be reached directly, pass `--hosts`, so that no website can read it through a visitor's browser.
-- `--shared Name=tier,tier` shows tiers on one shared capacity together, without percentages of their own.
+- `--shared Name=tier,tier` shows tiers on one shared capacity together, without percentages of their own. Their available space is the largest of the volumes', since adding them up could count the same space twice. What other data uses of the shared capacity is not measured.
+- Available space requires usage recorded by a `g33k-storage` that reports it. Until then the page shows "Not recorded yet".
 - The page loads nothing from elsewhere and has no controls that change anything.
 - Direction compares tier ranks: `up` is to a faster tier. Moves within a rank are `lateral`.
 - Moves and runs are kept for a year, usage samples for 90 days, and daily totals forever. Totals older than the event files cannot be rebuilt: run `g33k-statsd backup --db <db> --to <dir>` daily.

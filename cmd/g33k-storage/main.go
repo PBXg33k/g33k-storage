@@ -15,7 +15,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/dustin/go-humanize"
 	"github.com/PBXg33k/g33k-storage/internal/audit"
 	"github.com/PBXg33k/g33k-storage/internal/btrfs"
 	"github.com/PBXg33k/g33k-storage/internal/config"
@@ -26,6 +25,7 @@ import (
 	"github.com/PBXg33k/g33k-storage/internal/store"
 	"github.com/PBXg33k/g33k-storage/internal/tiercheck"
 	"github.com/PBXg33k/g33k-storage/internal/tierstat"
+	"github.com/dustin/go-humanize"
 )
 
 const defaultConfigPath = "/etc/g33k-storage/config.yaml"
@@ -103,7 +103,7 @@ Commands:
   dedup            BLAKE3 cross-tier duplicate check + same-tier Btrfs FIDEDUPERANGE
   boost            Manually boost heat score of a relative path to queue promotion
   db               State DB: 'restore', 'snapshot', 'check' or 'init' (tmpfs-backed DB)
-  events           Record 'usage' or a service's 'unit-result' in the events directory
+  events           Record 'usage', a whole-backlog 'projection' or a service's 'unit-result' in the events directory
   hold             Stop moves into a tier for a while ('hold ssdpool --for 12h'); 'hold list', 'release'
   bees-guard       Verify Btrfs unallocated space (> min_unallocated_pct) and gate beesd
 `)

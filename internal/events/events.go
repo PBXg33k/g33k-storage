@@ -92,6 +92,7 @@ type RunPlanned struct {
 
 // MoveInfo describes one move. Hardlinked names move together and share one event.
 type MoveInfo struct {
+	Op      int    `json:"op,omitempty"` // 1-based move index within the run, matching move_start to its outcome
 	Kind    string `json:"kind"`
 	Reason  string `json:"reason"`
 	Rule    string `json:"rule"`
@@ -102,6 +103,11 @@ type MoveInfo struct {
 	Size    int64  `json:"size"`
 	Paths   []Path `json:"paths"`
 	Rescue  bool   `json:"rescue,omitempty"` // copied off a read-only tier, the source remains
+}
+
+type MoveStart struct {
+	Header
+	MoveInfo
 }
 
 type Move struct {
@@ -120,7 +126,8 @@ type MoveFailed struct {
 const (
 	SkipOpen            = "open"
 	SkipTierUnavailable = "tier_unavailable"
-	SkipStopped         = "stopped" // copy aborted by SIGTERM or SIGINT
+	SkipStopped         = "stopped"  // copy aborted by SIGTERM or SIGINT
+	SkipNoSpace         = "no_space" // destination headroom was not freed because an earlier drain move failed or was skipped
 )
 
 type MoveSkipped struct {
@@ -139,17 +146,18 @@ const (
 
 type RunEnd struct {
 	Header
-	Status       string `json:"status"`
-	Stage        string `json:"stage"` // last stage reached: open_db, plan, execute
-	Error        string `json:"error,omitempty"`
-	ExitCode     int    `json:"exit_code"`
-	Attempted    int    `json:"attempted"`
-	Succeeded    int    `json:"succeeded"`
-	SkippedOpen  int    `json:"skipped_open"`
-	SkippedOther int    `json:"skipped_other"`
-	Failed       int    `json:"failed"`
-	BytesMoved   uint64 `json:"bytes_moved"`
-	DurationMS   int64  `json:"duration_ms"`
+	Status          string `json:"status"`
+	Stage           string `json:"stage"` // last stage reached: open_db, plan, execute
+	Error           string `json:"error,omitempty"`
+	ExitCode        int    `json:"exit_code"`
+	Attempted       int    `json:"attempted"`
+	Succeeded       int    `json:"succeeded"`
+	SkippedOpen     int    `json:"skipped_open"`
+	SkippedOther    int    `json:"skipped_other"`
+	Failed          int    `json:"failed"`
+	BytesMoved      uint64 `json:"bytes_moved"`
+	PeakConcurrency int    `json:"peak_concurrency,omitempty"`
+	DurationMS      int64  `json:"duration_ms"`
 }
 
 // UnitResult is written by a service's ExecStopPost. It covers failures that happen before a run can
@@ -167,14 +175,40 @@ type TierUsage struct {
 	Tiers any `json:"tiers"`
 }
 
-func (*RunStart) eventType() string    { return "run_start" }
-func (*RunPlanned) eventType() string  { return "run_planned" }
-func (*Move) eventType() string        { return "move" }
-func (*MoveFailed) eventType() string  { return "move_failed" }
-func (*MoveSkipped) eventType() string { return "move_skipped" }
-func (*RunEnd) eventType() string      { return "run_end" }
-func (*UnitResult) eventType() string  { return "unit_result" }
-func (*TierUsage) eventType() string   { return "tier_usage" }
+// TierProjection is where each tier ends up once every pending move is done: a plan of the whole backlog,
+// without the per-run limits. It is written by its own timer, not by the mover.
+type TierProjection struct {
+	Header
+	PlanMS        int64           `json:"plan_ms"`
+	Moves         int             `json:"moves"`
+	Bytes         uint64          `json:"bytes"`
+	Filter        string          `json:"filter,omitempty"`
+	DegradedTiers []string        `json:"degraded_tiers,omitempty"`
+	Tiers         []ProjectedTier `json:"tiers"` // tiers that could be inspected
+}
+
+type ProjectedTier struct {
+	ID             string `json:"id"`
+	Rank           int    `json:"rank"`
+	TotalBytes     uint64 `json:"total_bytes"`
+	UsedBytes      uint64 `json:"used_bytes"`      // when planned
+	ProjectedBytes uint64 `json:"projected_bytes"` // used once every move is done
+	InBytes        uint64 `json:"in_bytes"`
+	OutBytes       uint64 `json:"out_bytes"` // bytes freed: a copy off a read-only tier frees nothing
+	MovesIn        int    `json:"moves_in"`
+	MovesOut       int    `json:"moves_out"`
+}
+
+func (*RunStart) eventType() string       { return "run_start" }
+func (*RunPlanned) eventType() string     { return "run_planned" }
+func (*MoveStart) eventType() string      { return "move_start" }
+func (*Move) eventType() string           { return "move" }
+func (*MoveFailed) eventType() string     { return "move_failed" }
+func (*MoveSkipped) eventType() string    { return "move_skipped" }
+func (*RunEnd) eventType() string         { return "run_end" }
+func (*UnitResult) eventType() string     { return "unit_result" }
+func (*TierUsage) eventType() string      { return "tier_usage" }
+func (*TierProjection) eventType() string { return "tier_projection" }
 
 // Emitter records the events of one process. A nil Emitter records nothing.
 type Emitter struct {

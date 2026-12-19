@@ -373,3 +373,100 @@ func TestNetworkTierValidation(t *testing.T) {
 		t.Fatalf("probe_timeout on btrfs: %v", err)
 	}
 }
+
+func TestIOGroupAndConcurrencyValidation(t *testing.T) {
+	raw := []byte(`
+tiers:
+  - {id: nvme, rank: 0, mount_point: /mnt/nvme, fs_type: btrfs}
+  - {id: ssdpool, rank: 1, mount_point: /mnt/ssd, fs_type: btrfs}
+  - {id: t7-pool, rank: 2, mount_point: /mnt/t7, fs_type: btrfs}
+  - {id: nfs-ds1813, rank: 3, mount_point: /mnt/nfs, fs_type: nfs, mergerfs_mode: NC}
+  - {id: iscsi-ds414, rank: 3, mount_point: /mnt/iscsi, fs_type: btrfs}
+  - {id: jfs-media, rank: 4, mount_point: /mnt/jfs1, fs_type: juicefs, io_group: " juicefs "}
+  - {id: jfs-lewd, rank: 4, mount_point: /mnt/jfs2, fs_type: juicefs, io_group: juicefs, read_only: true}
+`)
+	cfg, err := config.Parse(raw)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if got := cfg.Tiers[0].EffectiveIOGroup(); got != "nvme" {
+		t.Fatalf("default EffectiveIOGroup = %q, want nvme", got)
+	}
+	if got := cfg.Tiers[5].EffectiveIOGroup(); got != "juicefs" {
+		t.Fatalf("trimmed EffectiveIOGroup = %q, want juicefs", got)
+	}
+	// 6 unique io_groups (nvme, ssdpool, t7-pool, nfs-ds1813, iscsi-ds414, juicefs) -> 3 parallel disjoint pairs
+	if got := cfg.EffectiveMaxConcurrentMoves(); got != 3 {
+		t.Fatalf("auto EffectiveMaxConcurrentMoves = %d, want 3", got)
+	}
+
+	cfg.Mover.MaxConcurrentMoves = 2
+	if got := cfg.EffectiveMaxConcurrentMoves(); got != 2 {
+		t.Fatalf("explicit EffectiveMaxConcurrentMoves = %d, want 2", got)
+	}
+
+	if _, err := config.Parse([]byte("tiers:\n  - {id: hot, rank: 0, mount_point: /a}\nmover:\n  max_concurrent_moves: -1\n")); err == nil ||
+		!strings.Contains(err.Error(), "max_concurrent_moves") {
+		t.Fatalf("expected error for negative max_concurrent_moves, got %v", err)
+	}
+
+	if _, err := config.Parse([]byte("tiers:\n  - {id: hot, rank: 0, mount_point: /a, max_concurrent_reads: -1}\n")); err == nil ||
+		!strings.Contains(err.Error(), "max_concurrent_reads") {
+		t.Fatalf("expected error for negative max_concurrent_reads, got %v", err)
+	}
+
+	// 3-tier topology with max_concurrent_reads=2 on nvme: 1 source can fan out to 2 distinct destinations -> auto=2 (not 3/2=1).
+	fanOutCfg, err := config.Parse([]byte(`
+tiers:
+  - {id: nvme, rank: 0, mount_point: /mnt/nvme, fs_type: btrfs, max_concurrent_reads: 2}
+  - {id: ssdpool, rank: 1, mount_point: /mnt/ssd, fs_type: btrfs}
+  - {id: nfs-ds1813, rank: 3, mount_point: /mnt/nfs, fs_type: nfs, mergerfs_mode: NC}
+`))
+	if err != nil {
+		t.Fatalf("unexpected parse error for 3-tier fan-out config: %v", err)
+	}
+	if got := fanOutCfg.EffectiveMaxConcurrentMoves(); got != 2 {
+		t.Fatalf("3-tier fan-out EffectiveMaxConcurrentMoves = %d, want 2", got)
+	}
+
+	// Conflicting max_concurrent_reads inside one io_group clamps to the tightest member and emits a warning.
+	conflictCfg, err := config.Parse([]byte(`
+tiers:
+  - {id: nvme, rank: 0, mount_point: /mnt/nvme, fs_type: btrfs}
+  - {id: jfs-a, rank: 4, mount_point: /mnt/jfs1, fs_type: juicefs, io_group: juicefs, max_concurrent_reads: 3}
+  - {id: jfs-b, rank: 4, mount_point: /mnt/jfs2, fs_type: juicefs, io_group: juicefs, read_only: true}
+`))
+	if err != nil {
+		t.Fatalf("unexpected parse error for io_group conflict config: %v", err)
+	}
+	if got := conflictCfg.IOGroupMaxConcurrentReads()["juicefs"]; got != 1 {
+		t.Fatalf("clamped IOGroupMaxConcurrentReads[juicefs] = %d, want 1", got)
+	}
+	if warns := strings.Join(conflictCfg.Warnings(), "\n"); !strings.Contains(warns, `io_group "juicefs"`) {
+		t.Fatalf("expected conflict warning for io_group juicefs, got %q", warns)
+	}
+}
+
+func TestPromoteCeiling(t *testing.T) {
+	parse := func(extra string) (*config.Config, error) {
+		return config.Parse([]byte("tiers:\n  - {id: hot, rank: 0, mount_point: /a, fs_type: btrfs, high_watermark_pct: 90, low_watermark_pct: 80" + extra + "}\n"))
+	}
+	cfg, err := parse("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Tiers[0].PromoteCeilingPct; got != 80 {
+		t.Fatalf("default promote_ceiling_pct = %v, want the low watermark 80", got)
+	}
+	for extra, ok := range map[string]bool{
+		", promote_ceiling_pct: 80": true,
+		", promote_ceiling_pct: 85": true,
+		", promote_ceiling_pct: 90": true,
+		", promote_ceiling_pct: 79": false,
+		", promote_ceiling_pct: 91": false,
+	} {
+		if _, err := parse(extra); (err == nil) != ok {
+			t.Errorf("%q: err=%v", extra, err)
+		}
+	}
+}

@@ -92,14 +92,34 @@ function meter(label, pct, marks = []) {
   for (const p of marks) { const b = el('b'); b.style.left = `calc(${p}% - 1px)`; m.append(b); }
   return m;
 }
-function tierCard(t) {
+// Where a tier ends up once every pending move is done. Shown in grey when outdated, not hidden: still a hint.
+// It is reached once current usage is within 0.25% of the capacity of it.
+function projection(proj, t) {
+  const p = proj?.tiers.find((x) => x.id === t.id);
+  if (!p || !p.total_bytes || (!p.in_bytes && !p.out_bytes)) return null;
+  const pct = (p.projected_bytes / p.total_bytes) * 100, left = p.projected_bytes - t.used_bytes;
+  const reached = Math.abs(left) <= p.total_bytes * 0.0025;
+  const text = `${pct.toFixed(1)}% after planned moves ` + (reached ? '· on target' : `(${left < 0 ? '−' : '+'}${bytes(Math.abs(left))} to go)`);
+  const tip = `Planned ${when(proj.ts)}${proj.stale ? ' (outdated)' : ''}: ${bytes(p.in_bytes)} in (${count(p.moves_in, 'move')}), ` +
+    `${bytes(p.out_bytes)} out (${count(p.moves_out, 'move')}). Usage once every pending move is done, without the per-run limit.`;
+  return { pct, text, tip, cls: proj.stale ? 'proj stale' : reached ? 'proj reached' : 'proj' };
+}
+function tierCard(t, proj) {
   const card = el('div', { class: 'card' }, el('div', { class: 'row' }, el('span', { class: 'name' }, t.id), stateBadge(TIER_STATES, t.state)));
-  if (t.error) { card.append(el('p', { class: 'err' }, t.error)); return card; }
+  if (t.error) { card.dataset.tier = t.id; card.append(el('p', { class: 'err' }, t.error)); return card; }
   const pct = t.total_bytes ? (t.used_bytes / t.total_bytes) * 100 : 0;
   const marks = t.read_only ? [] : [t.low_watermark_pct, t.high_watermark_pct].filter((p) => p > 0 && p < 100);
+  const pr = projection(proj, t), bar = meter(`${pct.toFixed(1)}% used${pr ? `, ${pr.text}` : ''}`, pct, marks);
+  bar.dataset.tier = t.id;
+  if (pr) {
+    const m = el('s', { class: pr.cls, title: pr.tip }, '▼');
+    m.style.left = `${Math.min(100, Math.max(0, pr.pct))}%`;
+    bar.append(m);
+  }
   card.append(
-    meter(`${pct.toFixed(1)}% used`, pct, marks),
+    bar,
     el('div', { class: 'row sub' }, el('span', {}, `${bytes(t.used_bytes)} of ${bytes(t.total_bytes)}`), el('span', {}, `${pct.toFixed(1)}%`)),
+    ...(pr ? [el('div', { class: `sub ${pr.cls}`, title: pr.tip }, `▼ ${pr.text}${proj.stale ? ` · outdated, planned ${when(proj.ts)}` : ''}`)] : []),
     el('div', { class: 'sub' }, [`${bytes(t.free_bytes)} free`, t.unallocated_bytes !== undefined && `${bytes(t.unallocated_bytes)} unallocated`, t.read_only && 'read-only', marks.length && `target ${t.low_watermark_pct}–${t.high_watermark_pct}%`].filter(Boolean).join(' · ')));
   return card;
 }
@@ -109,25 +129,146 @@ function groupCard(g, tiers) {
     el('div', { class: 'row' }, el('span', { class: 'name' }, g.name), el('span', { class: 'sub' }, `${count(tiers.length, 'volume')}, shared capacity`)),
     el('div', { class: 'value' }, bytes(known.reduce((s, t) => s + t.used_bytes, 0))),
     known.length < tiers.length && el('p', { class: 'sub' }, 'Incomplete: not every volume answered'),
-    tiers.map((t) => el('div', { class: 'row sub' }, el('span', {}, t.id + (t.read_only ? ' (read-only)' : '')),
+    tiers.map((t) => el('div', { class: 'row sub', 'data-tier': t.id }, el('span', {}, t.id + (t.read_only ? ' (read-only)' : '')),
       el('span', {}, t.error ? stateBadge(TIER_STATES, t.state) : bytes(t.used_bytes)))));
+}
+
+// ---- free space
+function limitText(t) {
+  switch (t.available_limit) {
+    case 'read_only': return 'Read-only';
+    case 'free': return 'Free space';
+    case 'min_free': return `Keeps ${bytes(t.min_free_bytes)} free`;
+    case 'min_file_size': return t.min_file_size > t.total_bytes ? 'Closed to new files' : `Only files from ${bytes(t.min_file_size)}`;
+    case 'high_watermark': return `High watermark ${t.high_watermark_pct}%`;
+    default: return t.available_limit || '';
+  }
+}
+function freeRow(t) {
+  const known = !t.error && t.available_bytes !== undefined;
+  // Nobody can write to what is free on a read-only tier.
+  const free = t.error ? null : t.available_limit === 'read_only' || t.read_only ? 0 : t.free_bytes;
+  return { name: t.id, free, total: t.error ? null : t.total_bytes, avail: known ? t.available_bytes : null,
+    note: t.error ? (TIER_STATES[t.state] || [])[2] || t.state : !known ? 'Not recorded yet' : limitText(t) };
+}
+// One figure for volumes that share a capacity: adding them up could count the same space twice.
+function groupRow(g, tiers) {
+  const rows = tiers.map(freeRow), missing = rows.some((r) => r.free === null), best = rows.reduce((a, b) => (b.avail ?? -1) > (a.avail ?? -1) ? b : a);
+  const max = (key) => rows.some((r) => r[key] !== null) ? Math.max(...rows.map((r) => r[key] ?? 0)) : null;
+  return { name: g.name, free: max('free'), total: null, avail: max('avail'), partial: { free: missing, avail: rows.some((r) => r.avail === null) },
+    note: [best.avail === null ? 'Not known' : `${best.note} (${best.name})`, missing && 'not every volume answered'].filter(Boolean).join(', ') };
+}
+function showFree(u) {
+  const grouped = new Set(groups.flatMap((g) => g.tiers));
+  const rows = u.tiers.filter((t) => !grouped.has(t.id)).sort((a, b) => byRank(a.id, b.id)).map(freeRow), local = rows.length;
+  for (const g of groups) {
+    const ts = u.tiers.filter((t) => g.tiers.includes(t.id));
+    if (ts.length) rows.push(groupRow(g, ts));
+  }
+  const totalOf = (rs, key) => rs.some((r) => r[key] !== null) ? rs.reduce((s, r) => s + (r[key] ?? 0), 0) : null;
+  const incomplete = (rs, key) => rs.some((r) => r[key] === null || r.partial?.[key]);
+  const amount = (n, part) => n === null ? '–' : (part ? 'at least ' : '') + bytes(n);
+  const tile = (label, rs) => el('div', { class: 'card' }, el('div', { class: 'sub' }, label),
+    el('div', { class: 'value' }, amount(totalOf(rs, 'avail'), incomplete(rs, 'avail'))),
+    el('div', { class: 'sub' }, `available for moves · ${amount(totalOf(rs, 'free'), incomplete(rs, 'free'))} free`));
+  const shared = rows.slice(local), tiles = rows.length ? [tile('Pool', rows)] : [];
+  if (shared.length && local) tiles.push(tile(`Without ${shared.map((r) => r.name).join(', ')}`, rows.slice(0, local)), ...shared.map((r) => tile(r.name, [r])));
+  replace($('#free-tiles'), tiles);
+  $('#free').hidden = !rows.length;
+  replace($('#free'), el('table', {},
+    el('thead', {}, el('tr', {}, ['Tier', 'Available for moves', 'Free', 'Limited by'].map((h) => el('th', { scope: 'col' }, h)))),
+    el('tbody', {}, rows.map((r) => el('tr', {}, el('th', { scope: 'row' }, r.name), el('td', {}, el('strong', {}, amount(r.avail, r.partial?.avail))),
+      el('td', {}, amount(r.free, r.partial?.free), r.total > 0 && ` (${((r.free / r.total) * 100).toFixed(1)}%)`), el('td', {}, r.note))))));
+  $('#free-note').textContent = !u.ts ? 'No usage has been recorded yet.' : [u.stale ? `⚠ Outdated: last recorded ${when(u.ts)}.` : `Recorded ${when(u.ts)}.`,
+    'Available for moves is what the mover may still place on a tier, within its watermark and minimum free space.',
+    ...shared.map((r) => `${r.name} is limited by its volumes’ own capacity here; what is left of the shared capacity is not measured.`)].join(' ');
 }
 function showTiers(u) {
   ranks = Object.fromEntries(u.tiers.map((t) => [t.id, t.rank]));
   const grouped = new Set(groups.flatMap((g) => g.tiers));
-  const cards = u.tiers.filter((t) => !grouped.has(t.id)).sort((a, b) => byRank(a.id, b.id)).map(tierCard);
+  const cards = u.tiers.filter((t) => !grouped.has(t.id)).sort((a, b) => byRank(a.id, b.id)).map((t) => tierCard(t, u.projection));
   for (const g of groups) {
     const ts = u.tiers.filter((t) => g.tiers.includes(t.id));
     if (ts.length) cards.push(groupCard(g, ts));
   }
   replace($('#tiers'), cards);
-  $('#tiers-note').textContent = !u.ts ? 'No usage has been recorded yet.' : u.stale ? `⚠ Outdated: last recorded ${when(u.ts)}. A mount may not be answering.` : `Recorded ${when(u.ts)}. Marks show the low and high watermarks.`;
+  showFree(u);
+  $('#tiers-note').textContent = !u.ts ? 'No usage has been recorded yet.' : u.stale ? `⚠ Outdated: last recorded ${when(u.ts)}. A mount may not be answering.` : `Recorded ${when(u.ts)}. Marks show the low and high watermarks${u.projection ? ', ▼ the usage once every planned move is done' : ''}.`;
 }
 
+// ---- moves in flight: an arrow from tier to tier for every pair copying right now. Decoration only.
+let flowPairs = [], flowSig = '';
+function flows(moves = null) {
+  if (moves) {
+    const pairs = new Map();
+    for (const m of moves) {
+      const k = `${m.src}>${m.dst}`, p = pairs.get(k) || { src: m.src, dst: m.dst, dir: m.direction, n: 0, bytes: 0 };
+      p.n++; p.bytes += m.size;
+      pairs.set(k, p);
+    }
+    flowPairs = [...pairs.values()];
+  }
+  const sec = $('#tiers').parentElement, box = sec.getBoundingClientRect();
+  const anchor = (id) => $('#tiers').querySelector(`[data-tier="${CSS.escape(id)}"]`);
+  const lines = [];
+  for (const p of flowPairs) {
+    const ea = anchor(p.src), eb = anchor(p.dst);
+    if (!ea || !eb || ea.closest('.card') === eb.closest('.card')) continue;
+    const at = (e) => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2 - box.left, r.top + r.height / 2 - box.top].map(Math.round); };
+    lines.push({ ...p, a: at(ea), b: at(eb) });
+  }
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // Same picture: leave it alone, so the animation does not jump back on every refresh.
+  const sig = JSON.stringify([still, lines.map((l) => [l.dir, l.n, l.a, l.b])]);
+  if (sig === flowSig) return;
+  flowSig = sig;
+  let layer = sec.querySelector(':scope > svg.flows');
+  if (!lines.length) { layer?.remove(); return; }
+  if (!layer) { layer = svg('svg', { class: 'flows', 'aria-hidden': 'true' }); sec.append(layer); }
+  layer.replaceChildren(...lines.map(({ a, b, n, dir, src, dst, bytes: size }) => {
+    const dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy) || 1, bend = Math.min(90, Math.max(28, len * .22));
+    // Bend to the left of travel, so two opposite flows between the same tiers do not overlap.
+    const c = [(a[0] + b[0]) / 2 + (dy / len) * bend, (a[1] + b[1]) / 2 - (dx / len) * bend];
+    const d = `M${a}Q${c} ${b}`, g = svg('g', { class: `flow ${DIRS[dir] ? dir : 'unknown'}` });
+    g.append(svg('title', {}, `${src} → ${dst}: ${count(n, 'move')}, ${bytes(size)}`), svg('path', { class: 'track', d }));
+    const ang = Math.atan2(b[1] - c[1], b[0] - c[0]), head = (r, t) => [b[0] - 11 * Math.cos(ang + t) * r, b[1] - 11 * Math.sin(ang + t) * r].map((v) => v.toFixed(1));
+    g.append(svg('path', { class: 'head', d: `M${b}L${head(1, .45)}L${head(.6, 0)}L${head(1, -.45)}Z` }));
+    if (!still) {
+      const k = Math.min(6, 2 + n), dur = Math.min(3, Math.max(1.2, len / 140));
+      for (let i = 0; i < k; i++) {
+        const begin = `${(-i * dur / k).toFixed(2)}s`;
+        g.append(svg('circle', { class: 'dot', r: 3.5 },
+          svg('animateMotion', { path: d, dur: `${dur}s`, begin, repeatCount: 'indefinite' }),
+          svg('animate', { attributeName: 'opacity', values: '0;1;1;0', keyTimes: '0;.15;.8;1', dur: `${dur}s`, begin, repeatCount: 'indefinite' })));
+      }
+    }
+    if (n > 1) {
+      const mid = [.25 * a[0] + .5 * c[0] + .25 * b[0], .25 * a[1] + .5 * c[1] + .25 * b[1]];
+      g.append(svg('text', { x: mid[0], y: mid[1] + 4, 'text-anchor': 'middle' }, `×${n}`));
+    }
+    return g;
+  }));
+}
+new ResizeObserver(() => flows()).observe($('#tiers'));
+
 // ---- runs
+function activeItem(m) {
+  const path = m.paths[0] ?? '', cut = path.lastIndexOf('/') + 1, copying = Math.max(0, Date.now() - new Date(m.started));
+  return el('li', {},
+    el('div', { class: 'row' },
+      el('div', { class: 'path' }, el('div', { class: 'file' }, path.slice(cut)), cut > 0 && el('div', { class: 'dir' }, path.slice(0, cut))),
+      el('span', { class: 'size' }, bytes(m.size))),
+    el('div', { class: 'meta' },
+      badge('', ARROWS[m.direction], DIRS[m.direction]),
+      el('span', {}, `${m.src} → ${m.dst}`),
+      el('span', {}, `copying ${dur(copying)}`),
+      m.path_count > 1 && el('span', {}, `${num(m.path_count)} names`),
+      m.rescue && el('span', {}, 'rescue copy')));
+}
 function progress(r) {
-  const elapsed = Date.now() - new Date(r.started);
-  const out = [el('div', { class: 'row' }, stateBadge(RUN_STATES, 'running'), el('span', { class: 'sub' }, `since ${when(r.started)} (${dur(elapsed)})`))];
+  const elapsed = Date.now() - new Date(r.started), active = r.active_moves || [];
+  const head = [`since ${when(r.started)} (${dur(elapsed)})`, active.length > 1 && `${num(active.length)} parallel`].filter(Boolean).join(' · ');
+  const out = [el('div', { class: 'row' }, stateBadge(RUN_STATES, 'running'), el('span', { class: 'sub' }, head))];
   if (r.planned_moves === undefined) return [...out, el('p', { class: 'sub' }, 'Planning')];
   const total = r.planned_bytes, pct = total ? (r.bytes_moved / total) * 100 : 0, moving = elapsed - r.plan_ms;
   out.push(meter(`${pct.toFixed(0)}% of planned bytes moved`, pct),
@@ -143,6 +284,7 @@ function progress(r) {
   if (r.failed) bits.push(count(r.failed, 'failure'));
   if (r.skipped_open + r.skipped_other) bits.push(`${num(r.skipped_open + r.skipped_other)} skipped`);
   if (bits.length) out.push(el('p', { class: 'sub' }, bits.join(' · ')));
+  if (active.length) out.push(el('ul', { class: 'list', 'aria-label': 'Moves in progress' }, active.map(activeItem)));
   return out;
 }
 function runItem(r) {
@@ -152,6 +294,7 @@ function runItem(r) {
   if (r.skipped_open) facts.push(`${num(r.skipped_open)} skipped (open)`);
   if (r.skipped_other) facts.push(`${num(r.skipped_other)} skipped`);
   if (r.duration_ms !== undefined) facts.push(dur(r.duration_ms));
+  if (r.peak_concurrency > 1) facts.push(`up to ${num(r.peak_concurrency)} parallel`);
   if (r.trigger === 'manual') facts.push('started by hand');
   if (r.filter) facts.push(`filter: ${r.filter}`);
   // The service can fail after a run that did not, such as in a later step.
@@ -301,7 +444,7 @@ function pick(src, dst) {
 }
 
 // ---- events
-const SKIPS = { open: 'in use', tier_unavailable: 'tier unavailable', stopped: 'stopped' };
+const SKIPS = { open: 'in use', tier_unavailable: 'tier unavailable', stopped: 'stopped', no_space: 'not enough space' };
 function moveItem(m) {
   const path = m.paths[0] ?? '', cut = path.lastIndexOf('/') + 1;
   const result = m.outcome === 'failed' ? badge('critical', '×', 'Failed') : m.outcome === 'skipped' ? badge('warning', '!', `Skipped: ${SKIPS[m.skip] || m.skip}`) : badge('', ARROWS[m.direction], DIRS[m.direction]);
@@ -350,6 +493,7 @@ async function loadNow() {
   replace($('#health'), status.ok ? badge('good', '✓', `Up to date, ${when(status.last_scan)}`) : badge('critical', '×', `Not reading events: ${status.ingest_error || 'starting'}`));
   $('#foot').textContent = [`Days and times: ${zone}`, since && `recorded since ${when(since)}`, status.bad_lines && `${count(status.bad_lines, 'unreadable line')} skipped`, status.prune_error && `clean-up failed: ${status.prune_error}`].filter(Boolean).join(' · ');
   showTiers(usage); showRuns(runs);
+  flows(runs.runs.find((r) => r.status === 'running')?.active_moves || []);
 }
 function options(sel, values) {
   const keep = sel.value;

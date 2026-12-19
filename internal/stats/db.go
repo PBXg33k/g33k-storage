@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 // Every time column is in Unix milliseconds. Days are calendar days in the configured time zone.
 //
@@ -47,9 +47,10 @@ CREATE TABLE IF NOT EXISTS runs (
 	succeeded     INTEGER NOT NULL DEFAULT 0,
 	skipped_open  INTEGER NOT NULL DEFAULT 0,
 	skipped_other INTEGER NOT NULL DEFAULT 0,
-	failed        INTEGER NOT NULL DEFAULT 0,
-	bytes_moved   INTEGER NOT NULL DEFAULT 0,
-	duration_ms   INTEGER
+	failed           INTEGER NOT NULL DEFAULT 0,
+	bytes_moved      INTEGER NOT NULL DEFAULT 0,
+	peak_concurrency INTEGER NOT NULL DEFAULT 0,
+	duration_ms      INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_runs_started ON runs (started);
 CREATE INDEX IF NOT EXISTS idx_runs_invocation ON runs (invocation_id);
@@ -70,6 +71,7 @@ CREATE TABLE IF NOT EXISTS moves (
 	id          INTEGER PRIMARY KEY,
 	run_id      TEXT NOT NULL,
 	seq         INTEGER NOT NULL,
+	op          INTEGER NOT NULL DEFAULT 0,
 	ts          INTEGER NOT NULL,
 	day         TEXT NOT NULL,
 	outcome     TEXT NOT NULL,
@@ -93,6 +95,25 @@ CREATE TABLE IF NOT EXISTS moves (
 );
 CREATE INDEX IF NOT EXISTS idx_moves_ts ON moves (ts, id);
 CREATE INDEX IF NOT EXISTS idx_moves_outcome ON moves (outcome, ts, id);
+CREATE INDEX IF NOT EXISTS idx_moves_run_op ON moves (run_id, op) WHERE op > 0;
+
+CREATE TABLE IF NOT EXISTS active_moves (
+	run_id     TEXT NOT NULL,
+	op         INTEGER NOT NULL,
+	seq        INTEGER NOT NULL,
+	ts         INTEGER NOT NULL,
+	kind       TEXT NOT NULL,
+	src        TEXT NOT NULL,
+	src_rank   INTEGER NOT NULL,
+	dst        TEXT NOT NULL,
+	dst_rank   INTEGER NOT NULL,
+	direction  TEXT NOT NULL,
+	size       INTEGER NOT NULL,
+	paths      TEXT NOT NULL,
+	path_count INTEGER NOT NULL,
+	rescue     INTEGER NOT NULL,
+	PRIMARY KEY (run_id, op)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS daily (
 	day       TEXT NOT NULL,
@@ -195,6 +216,16 @@ func (d *DB) init() error {
 	if v > schemaVersion {
 		return fmt.Errorf("schema version %d is newer than this program supports (%d)", v, schemaVersion)
 	}
+	if v == 1 {
+		for _, ddl := range []string{
+			"ALTER TABLE runs ADD COLUMN peak_concurrency INTEGER NOT NULL DEFAULT 0",
+			"ALTER TABLE moves ADD COLUMN op INTEGER NOT NULL DEFAULT 0",
+		} {
+			if _, err := d.w.Exec(ddl); err != nil {
+				return err
+			}
+		}
+	}
 	if _, err := d.w.Exec(schema); err != nil {
 		return err
 	}
@@ -276,6 +307,7 @@ func (d *DB) Prune(r Retention, now time.Time) error {
 			arg int64
 		}{
 			{"DELETE FROM moves WHERE ts < ?", moves},
+			{"DELETE FROM active_moves WHERE ts < ?", moves},
 			{"DELETE FROM runs WHERE started < ?", moves},
 			{"DELETE FROM unit_results WHERE ts < ?", moves},
 			{"DELETE FROM usage WHERE ts < ?", usage},
