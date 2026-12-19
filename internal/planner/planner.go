@@ -484,7 +484,8 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 		}
 	}
 
-	canAccept := func(dstIdx int, bytes uint64) bool {
+	// canAccept reports whether the destination can take bytes without going over ceilingPct (see fillCeiling).
+	canAccept := func(dstIdx int, bytes uint64, ceilingPct float64) bool {
 		ds := &snapshots[dstIdx]
 		if ds.Missing || ds.FilteredOut || ds.TargetExcluded || ds.Tier.ReadOnly || ds.DegradedReadOnly || ds.Usage.TotalBytes == 0 {
 			return false
@@ -498,13 +499,33 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 			return false
 		}
 		newPct := (float64(newUsed) / float64(ds.Usage.TotalBytes)) * 100.0
-		return newPct <= ds.Tier.HighWatermarkPct
+		return newPct <= ceilingPct
+	}
+
+	// fillCeiling is how full a move may make its destination:
+	//   - into a slower tier (demotions, downward policy moves): the destination's high watermark;
+	//   - into a faster tier (promotions, recalls, upward policy moves): its promote_ceiling_pct (default the low
+	//     watermark), so the room between low and high stays free for new writes instead of being refilled;
+	//   - rescues off a read-only/degraded tier: the high watermark, getting data off comes first;
+	//   - proactive drains: the destination's low watermark, so a drain never pushes the next tier into demotion.
+	fillCeiling := func(srcIdx, dstIdx int, drain bool) float64 {
+		dst, src := &snapshots[dstIdx], &snapshots[srcIdx]
+		switch {
+		case drain:
+			return dst.Tier.LowWatermarkPct
+		case src.DegradedReadOnly || src.Tier.ReadOnly:
+			return dst.Tier.HighWatermarkPct
+		case dst.Tier.Rank < src.Tier.Rank:
+			return dst.Tier.PromoteCeilingPct
+		default:
+			return dst.Tier.HighWatermarkPct
+		}
 	}
 
 	// findWritableDestAtRank also returns tiers at that rank that had room but whose min_file_size excludes the file.
-	findWritableDestAtRank := func(targetRank int, size int64) (dstIdx int, ok bool, tooSmallFor []int) {
+	findWritableDestAtRank := func(srcIdx, targetRank int, size int64, drain bool) (dstIdx int, ok bool, tooSmallFor []int) {
 		for i, t := range cfg.Tiers {
-			if t.Rank != targetRank || t.ReadOnly || !canAccept(i, uint64(size)) {
+			if t.Rank != targetRank || t.ReadOnly || !canAccept(i, uint64(size), fillCeiling(srcIdx, i, drain)) {
 				continue
 			}
 			if !t.AcceptsFileSize(size) {
@@ -568,10 +589,10 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 	// heldFor remembers which tiers held a group back, so a group evaluated by several passes counts once and
 	// stops counting as held if a later pass does move it.
 	heldFor := make(map[*InodeGroup][]int)
-	placeInRanks := func(kind ActionKind, srcIdx int, g *InodeGroup, from, to, step int, reason func() string) bool {
+	placeInRanksFill := func(kind ActionKind, srcIdx int, g *InodeGroup, from, to, step int, drain bool, reason func() string) bool {
 		var tooSmallFor []int
 		for r := from; (to-r)*step >= 0; r += step {
-			dstIdx, ok, small := findWritableDestAtRank(r, g.Size)
+			dstIdx, ok, small := findWritableDestAtRank(srcIdx, r, g.Size, drain)
 			tooSmallFor = append(tooSmallFor, small...)
 			if ok {
 				if !commitMove(kind, reason(), srcIdx, dstIdx, g) {
@@ -589,6 +610,9 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 			heldFor[g] = tooSmallFor
 		}
 		return false
+	}
+	placeInRanks := func(kind ActionKind, srcIdx int, g *InodeGroup, from, to, step int, reason func() string) bool {
+		return placeInRanksFill(kind, srcIdx, g, from, to, step, false, reason)
 	}
 
 	isRecentlyModified := func(g *InodeGroup) bool {
@@ -654,49 +678,38 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 		}
 	}
 
-	// Pass 2: Waterfall Demotions FIRST (frees physical space on fast tiers down to LowWatermarkPct before promotions write into them)
+	// Pass 2: Waterfall Demotions FIRST (frees physical space on fast tiers down to LowWatermarkPct before promotions
+	// write into them; promotions stop at promote_ceiling_pct, by default that same low watermark)
 	tierOrder := make([]int, len(cfg.Tiers))
 	for i := range tierOrder {
 		tierOrder[i] = i
 	}
 	sort.Slice(tierOrder, func(i, j int) bool { return cfg.Tiers[tierOrder[i]].Rank < cfg.Tiers[tierOrder[j]].Rank })
 
-	for _, srcIdx := range tierOrder {
+	demotableSource := func(snap *TierSnapshot) bool {
+		return !snap.Missing && !snap.FilteredOut && !snap.Tier.ReadOnly && !snap.DegradedReadOnly && snap.Usage.TotalBytes > 0
+	}
+	belowMinFree := func(snap *TierSnapshot) bool {
+		if snap.Tier.MinFreeBytesParsed == 0 {
+			return false
+		}
+		if snap.ProjectedUsed >= snap.Usage.TotalBytes {
+			return true
+		}
+		free := snap.Usage.TotalBytes - snap.ProjectedUsed
+		return free < snap.Tier.MinFreeBytesParsed
+	}
+	projectedPct := func(snap *TierSnapshot) float64 {
+		return (float64(snap.ProjectedUsed) / float64(snap.Usage.TotalBytes)) * 100.0
+	}
+	reachedLowTarget := func(snap *TierSnapshot) bool {
+		return !belowMinFree(snap) && projectedPct(snap) <= snap.Tier.LowWatermarkPct
+	}
+	// demoteCandidates returns the tier's demotable files, coldest first: normal ones have been idle for at least
+	// min_demote_idle_days, emergency ones not yet (only used to restore min_free_bytes).
+	demoteCandidates := func(srcIdx int) (normal, emergency []*InodeGroup) {
 		snap := &snapshots[srcIdx]
-		if snap.Missing || snap.FilteredOut || snap.Tier.ReadOnly || snap.DegradedReadOnly || snap.Usage.TotalBytes == 0 {
-			continue
-		}
-		belowMinFree := func() bool {
-			if snap.Tier.MinFreeBytesParsed == 0 {
-				return false
-			}
-			if snap.ProjectedUsed >= snap.Usage.TotalBytes {
-				return true
-			}
-			free := snap.Usage.TotalBytes - snap.ProjectedUsed
-			return free < snap.Tier.MinFreeBytesParsed
-		}
-		needsDemote := func() bool {
-			if belowMinFree() {
-				return true
-			}
-			pct := (float64(snap.ProjectedUsed) / float64(snap.Usage.TotalBytes)) * 100.0
-			return pct > snap.Tier.HighWatermarkPct
-		}
-		reachedLowTarget := func() bool {
-			if belowMinFree() {
-				return false
-			}
-			pct := (float64(snap.ProjectedUsed) / float64(snap.Usage.TotalBytes)) * 100.0
-			return pct <= snap.Tier.LowWatermarkPct
-		}
-		if !needsDemote() {
-			continue
-		}
-
 		minIdle := cfg.Mover.MinDemoteIdleDays[snap.Tier.Rank]
-		var normalCandidates []*InodeGroup
-		var emergencyCandidates []*InodeGroup
 		for _, g := range tierGroups[srcIdx] {
 			if g.Size <= 0 || isRecentlyModified(g) {
 				continue
@@ -713,18 +726,29 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 				continue
 			}
 			if g.IdleDays >= minIdle {
-				normalCandidates = append(normalCandidates, g)
+				normal = append(normal, g)
 			} else {
-				emergencyCandidates = append(emergencyCandidates, g)
+				emergency = append(emergency, g)
 			}
 		}
+		for _, list := range [][]*InodeGroup{normal, emergency} {
+			sort.Slice(list, func(i, j int) bool { return coldEvictionScore(list[i]) > coldEvictionScore(list[j]) })
+		}
+		return normal, emergency
+	}
 
-		sort.Slice(normalCandidates, func(i, j int) bool {
-			return coldEvictionScore(normalCandidates[i]) > coldEvictionScore(normalCandidates[j])
-		})
+	for _, srcIdx := range tierOrder {
+		snap := &snapshots[srcIdx]
+		if !demotableSource(snap) {
+			continue
+		}
+		if !belowMinFree(snap) && projectedPct(snap) <= snap.Tier.HighWatermarkPct {
+			continue
+		}
+		normalCandidates, emergencyCandidates := demoteCandidates(srcIdx)
 
 		for _, g := range normalCandidates {
-			if reachedLowTarget() {
+			if reachedLowTarget(snap) {
 				break
 			}
 			placeInRanks(ActionDemote, srcIdx, g, snap.Tier.Rank+1, g.MaxRank, 1, func() string {
@@ -734,12 +758,9 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 
 		// Emergency min_free_bytes age bypass: if free space is STILL below min_free_bytes after exhausting
 		// aged files, bypass min_demote_idle_days just enough to restore the min_free_bytes floor.
-		if belowMinFree() && len(emergencyCandidates) > 0 {
-			sort.Slice(emergencyCandidates, func(i, j int) bool {
-				return coldEvictionScore(emergencyCandidates[i]) > coldEvictionScore(emergencyCandidates[j])
-			})
+		if belowMinFree(snap) && len(emergencyCandidates) > 0 {
 			for _, g := range emergencyCandidates {
-				if !belowMinFree() {
+				if !belowMinFree(snap) {
 					break
 				}
 				placeInRanks(ActionDemote, srcIdx, g, snap.Tier.Rank+1, g.MaxRank, 1, func() string {
@@ -824,6 +845,28 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 			recalled++
 			src.MinFileSize.RecallFiles++
 			src.MinFileSize.RecallBytes += uint64(rc.g.Size)
+		}
+	}
+
+	// Pass 5: Proactive drain (mover.proactive_drain). Tiers still above their low watermark demote aged cold files
+	// down to it, but only into tiers that stay at or below their own low watermark, so a drain never starts a
+	// demotion further down. Last, so it only uses run budget nothing else needed. Without it a tier between its
+	// watermarks keeps its cold files until it goes over the high watermark.
+	if cfg.Mover.ProactiveDrain {
+		for _, srcIdx := range tierOrder {
+			snap := &snapshots[srcIdx]
+			if !demotableSource(snap) || reachedLowTarget(snap) {
+				continue
+			}
+			normalCandidates, _ := demoteCandidates(srcIdx)
+			for _, g := range normalCandidates {
+				if reachedLowTarget(snap) {
+					break
+				}
+				placeInRanksFill(ActionDemote, srcIdx, g, snap.Tier.Rank+1, g.MaxRank, 1, true, func() string {
+					return fmt.Sprintf("proactive drain: tier %s above low watermark; idle %.1fd, heat %.2f", snap.Tier.ID, g.IdleDays, g.HeatScore)
+				})
+			}
 		}
 	}
 

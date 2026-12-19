@@ -446,3 +446,27 @@ tiers:
 		t.Fatalf("expected conflict warning for io_group juicefs, got %q", warns)
 	}
 }
+
+func TestPromoteCeiling(t *testing.T) {
+	parse := func(extra string) (*config.Config, error) {
+		return config.Parse([]byte("tiers:\n  - {id: hot, rank: 0, mount_point: /a, fs_type: btrfs, high_watermark_pct: 90, low_watermark_pct: 80" + extra + "}\n"))
+	}
+	cfg, err := parse("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Tiers[0].PromoteCeilingPct; got != 80 {
+		t.Fatalf("default promote_ceiling_pct = %v, want the low watermark 80", got)
+	}
+	for extra, ok := range map[string]bool{
+		", promote_ceiling_pct: 80": true,
+		", promote_ceiling_pct: 85": true,
+		", promote_ceiling_pct: 90": true,
+		", promote_ceiling_pct: 79": false,
+		", promote_ceiling_pct: 91": false,
+	} {
+		if _, err := parse(extra); (err == nil) != ok {
+			t.Errorf("%q: err=%v", extra, err)
+		}
+	}
+}

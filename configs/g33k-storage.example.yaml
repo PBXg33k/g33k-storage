@@ -55,6 +55,7 @@ tiers:
     mergerfs_mode: RW
     high_watermark_pct: 82.0
     low_watermark_pct: 72.0
+    # promote_ceiling_pct: 72.0 # Promotions/recalls into this tier stop here (default: low_watermark_pct)
     min_free_bytes: 150GiB
     min_unallocated_pct: 5.0
     max_concurrent_reads: 3 # optional: allow flash source fan-out to distinct slower destinations (default 1; writes stay exclusive)
@@ -261,6 +262,7 @@ mover:
   max_bytes_per_run: 500GiB
   max_recall_files_per_run: 20000 # Default; caps recall_small_files moves per run across all tiers
   max_concurrent_moves: 0 # 0 = auto parallel moves across io_groups (including max_concurrent_reads fan-out); 1 = strictly sequential
+  proactive_drain: false # true = also demote aged cold files from tiers above their low watermark (into tiers that stay under theirs)
   verify_blake3: true
   verify_blake3_remote: false # Skip redundant full-file WAN S3 re-download after authenticated JuiceFS upload
   pause_bees_during_move: true

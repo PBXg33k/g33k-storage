@@ -550,3 +550,184 @@ func TestRecallRespectsMaxTierRank(t *testing.T) {
 	e.file("t4", "x/small", 10, 400)
 	wantMoves(t, e.plan()) // must not land on t3, which the rule excludes
 }
+
+// smallTier is a tier of 100 KiB, so 1% is 1 KiB and a few small files move it by whole percents.
+// Watermarks: high 90, low 50 (promote ceiling defaults to low).
+func (e *env) smallTier(id string, rank int, usedPct uint64) *config.TierConfig {
+	tc := e.tier(id, rank, 0, "")
+	const sz = 100 << 10
+	used := uint64(sz) / 100 * usedPct
+	e.usage[tc.MountPoint] = btrfs.Usage{TotalBytes: sz, UsedBytes: used, FreeBytes: sz - used}
+	return tc
+}
+
+func projectedPct(t *testing.T, p *planner.Plan, tier string) float64 {
+	t.Helper()
+	for _, s := range p.Tiers {
+		if s.Tier.ID == tier {
+			return s.ProjectedUsedPct
+		}
+	}
+	t.Fatalf("no tier %s", tier)
+	return 0
+}
+
+const kib = 1 << 10
+
+func TestPromotionsStopAtLowWatermark(t *testing.T) {
+	e := newEnv(t)
+	e.smallTier("t1", 1, 45)
+	e.smallTier("t2", 2, 10)
+	e.file("t2", "fits", 4*kib, 30)    // 45% -> 49%
+	e.file("t2", "too-big", 6*kib, 30) // would end at 55%, above the low watermark 50
+	e.heat("fits", 4)
+	e.heat("too-big", 5) // hotter, tried first
+	p := e.plan()
+	wantMoves(t, p, "promote fits t2->t1")
+	if pct := projectedPct(t, p, "t1"); pct > 50 {
+		t.Fatalf("t1 projected %.1f%%, above its promote ceiling", pct)
+	}
+}
+
+func TestPromoteCeilingHighRestoresOldBehaviour(t *testing.T) {
+	e := newEnv(t)
+	e.smallTier("t1", 1, 45).PromoteCeilingPct = 90
+	e.smallTier("t2", 2, 10)
+	e.file("t2", "big", 30*kib, 30) // 45% -> 75%, under high
+	e.heat("big", 4)
+	wantMoves(t, e.plan(), "promote big t2->t1")
+}
+
+func TestDemoteThenPromoteEndsAtLow(t *testing.T) {
+	e := newEnv(t)
+	e.smallTier("t1", 1, 93)
+	e.smallTier("t2", 2, 10)
+	for i := range 10 {
+		e.file("t1", fmt.Sprintf("cold%d", i), 5*kib, 400) // 50 KiB of cold files
+	}
+	e.file("t2", "hot1", 3*kib, 30)
+	e.file("t2", "hot2", 3*kib, 30)
+	e.heat("hot1", 4)
+	e.heat("hot2", 4)
+	for _, whole := range []bool{false, true} {
+		e.opts.WholeBacklog = whole
+		p := e.plan()
+		var demoted, promoted int
+		for _, m := range p.Moves {
+			switch m.Kind {
+			case planner.ActionDemote:
+				demoted++
+			case planner.ActionPromote:
+				promoted++
+			}
+		}
+		// 93% -> demote 9 files (45 KiB) to 48% -> only one 3 KiB promotion would fit under 50%, and it does not.
+		if demoted != 9 || promoted != 0 {
+			t.Fatalf("whole=%v: %d demotions, %d promotions, t1 at %.1f%%", whole, demoted, promoted, projectedPct(t, p, "t1"))
+		}
+		if pct := projectedPct(t, p, "t1"); pct > 50 {
+			t.Fatalf("whole=%v: t1 projected %.1f%%, want <= low watermark 50", whole, pct)
+		}
+	}
+}
+
+func TestDemotionsStillFillToHigh(t *testing.T) {
+	e := newEnv(t)
+	e.smallTier("t1", 1, 95)
+	e.smallTier("t2", 2, 60) // above its low watermark, below high
+	e.cfg.Rules = nil
+	for i := range 5 {
+		e.file("t1", fmt.Sprintf("cold%d", i), 5*kib, 400)
+	}
+	p := e.plan()
+	// t2 is above its low watermark but a demotion may still fill it up to its high watermark: 60% -> 85%.
+	wantMoves(t, p, "demote cold0 t1->t2", "demote cold1 t1->t2", "demote cold2 t1->t2", "demote cold3 t1->t2", "demote cold4 t1->t2")
+	if pct := projectedPct(t, p, "t2"); pct <= 50 || pct > 90 {
+		t.Fatalf("t2 projected %.1f%%", pct)
+	}
+}
+
+func TestUpwardMovesUseCeiling(t *testing.T) {
+	e := newEnv(t)
+	e.smallTier("t1", 1, 45)
+	e.smallTier("t2", 2, 10)
+	e.cfg.Rules = []config.PathRule{{Name: "fast", PathPrefixes: []string{"pinned/"}, MinTierRank: 0, MaxTierRank: 1}}
+	e.file("t2", "pinned/a", 4*kib, 30) // 45% -> 49%
+	e.file("t2", "pinned/b", 4*kib, 30) // would end at 53%
+	p := e.plan()
+	if len(p.Moves) != 1 || p.Moves[0].Kind != planner.ActionPolicyMove || p.Moves[0].DstTierID != "t1" {
+		t.Fatalf("want one policy move into t1, got %+v", p.Moves)
+	}
+	if pct := projectedPct(t, p, "t1"); pct > 50 {
+		t.Fatalf("t1 projected %.1f%%", pct)
+	}
+}
+
+func TestProactiveDrainOffByDefault(t *testing.T) {
+	e := newEnv(t)
+	e.smallTier("t1", 1, 70)
+	e.smallTier("t2", 2, 10)
+	e.file("t1", "cold", 5*kib, 400)
+	wantMoves(t, e.plan())
+}
+
+func TestProactiveDrainToLow(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Mover.ProactiveDrain = true
+	e.smallTier("t1", 1, 62)
+	e.smallTier("t2", 2, 10)
+	for i := range 4 {
+		e.file("t1", fmt.Sprintf("cold%d", i), 5*kib, 400+i) // cold3 is the coldest
+	}
+	p := e.plan()
+	// 62% -> 57% -> 52% -> 47%: three files.
+	wantMoves(t, p, "demote cold1 t1->t2", "demote cold2 t1->t2", "demote cold3 t1->t2")
+	for _, m := range p.Moves {
+		if !strings.HasPrefix(m.Reason, "proactive drain:") {
+			t.Fatalf("reason %q", m.Reason)
+		}
+	}
+	if pct := projectedPct(t, p, "t1"); pct > 50 {
+		t.Fatalf("t1 projected %.1f%%", pct)
+	}
+}
+
+func TestProactiveDrainRespectsDestLow(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Mover.ProactiveDrain = true
+	e.smallTier("t1", 1, 60)
+	e.smallTier("t2", 2, 47) // a 5 KiB drain would bring it to 52%, over its low watermark
+	e.smallTier("t3", 3, 10)
+	e.file("t1", "cold", 5*kib, 400)
+	wantMoves(t, e.plan(), "demote cold t1->t3")
+
+	e.cfg.Rules = []config.PathRule{{Name: "lan", PathPrefixes: []string{"cold"}, MinTierRank: 0, MaxTierRank: 2}}
+	wantMoves(t, e.plan()) // t3 not allowed, t2 has no drain room
+}
+
+func TestProactiveDrainSkipsYoungAndHot(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Mover.ProactiveDrain = true
+	e.smallTier("t1", 1, 60)
+	e.smallTier("t2", 2, 10)
+	e.file("t1", "young", 5*kib, 2) // min_demote_idle_days is 7
+	e.file("t1", "hot", 5*kib, 400)
+	e.heat("hot", 4) // >= promote_score_threshold 3
+	wantMoves(t, e.plan())
+}
+
+func TestProactiveDrainLowestBudgetPriority(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Mover.ProactiveDrain = true
+	e.cfg.Mover.MaxBytesPerRun = fmt.Sprintf("%dB", 4*kib)
+	e.smallTier("t1", 1, 30)
+	e.smallTier("t2", 2, 60)
+	e.smallTier("t3", 3, 10)
+	e.file("t2", "cold", 4*kib, 400)
+	e.file("t3", "hot", 4*kib, 30)
+	e.heat("hot", 4)
+	wantMoves(t, e.plan(), "promote hot t3->t1")
+
+	e.opts.WholeBacklog = true
+	wantMoves(t, e.plan(), "promote hot t3->t1", "demote cold t2->t3")
+}

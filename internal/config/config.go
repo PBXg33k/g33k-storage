@@ -68,17 +68,21 @@ type PrestageMapping struct {
 }
 
 type TierConfig struct {
-	ID                string            `yaml:"id"`
-	Rank              int               `yaml:"rank"`
-	MountPoint        string            `yaml:"mount_point"`
-	StorageRoot       string            `yaml:"storage_root"`
-	FSType            string            `yaml:"fs_type"`
-	ReadOnly          bool              `yaml:"read_only"`
-	Optional          *bool             `yaml:"optional,omitempty"`
-	RequireMountPoint *bool             `yaml:"require_mount_point,omitempty"`
-	MergerFSMode      string            `yaml:"mergerfs_mode,omitempty"`
-	HighWatermarkPct  float64           `yaml:"high_watermark_pct"`
-	LowWatermarkPct   float64           `yaml:"low_watermark_pct"`
+	ID                string  `yaml:"id"`
+	Rank              int     `yaml:"rank"`
+	MountPoint        string  `yaml:"mount_point"`
+	StorageRoot       string  `yaml:"storage_root"`
+	FSType            string  `yaml:"fs_type"`
+	ReadOnly          bool    `yaml:"read_only"`
+	Optional          *bool   `yaml:"optional,omitempty"`
+	RequireMountPoint *bool   `yaml:"require_mount_point,omitempty"`
+	MergerFSMode      string  `yaml:"mergerfs_mode,omitempty"`
+	HighWatermarkPct  float64 `yaml:"high_watermark_pct"`
+	LowWatermarkPct   float64 `yaml:"low_watermark_pct"`
+	// PromoteCeilingPct caps how full moves into this tier from a slower tier (promotions, recalls, upward policy
+	// moves) may make it. Defaults to LowWatermarkPct, so the gap up to HighWatermarkPct stays free for new writes;
+	// set it to HighWatermarkPct to let promotions fill the tier up to the high watermark.
+	PromoteCeilingPct float64           `yaml:"promote_ceiling_pct,omitempty"`
 	MinFreeBytes      string            `yaml:"min_free_bytes"`
 	MinFileSize       string            `yaml:"min_file_size,omitempty"`
 	RecallSmallFiles  bool              `yaml:"recall_small_files,omitempty"`
@@ -402,6 +406,14 @@ func (c *Config) NormalizeAndValidate() error {
 		}
 		if !t.ReadOnly && t.LowWatermarkPct <= 0 {
 			t.LowWatermarkPct = t.HighWatermarkPct - 6.0
+		}
+		if !t.ReadOnly {
+			if t.PromoteCeilingPct <= 0 {
+				t.PromoteCeilingPct = t.LowWatermarkPct
+			} else if t.PromoteCeilingPct < t.LowWatermarkPct || t.PromoteCeilingPct > t.HighWatermarkPct {
+				return fmt.Errorf("tier %s promote_ceiling_pct %.1f must be between low_watermark_pct %.1f and high_watermark_pct %.1f",
+					t.ID, t.PromoteCeilingPct, t.LowWatermarkPct, t.HighWatermarkPct)
+			}
 		}
 		if t.Rank > maxRank {
 			maxRank = t.Rank

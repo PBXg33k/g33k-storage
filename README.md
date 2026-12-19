@@ -67,6 +67,14 @@ CGO_ENABLED=0 go test -v ./...
 
 ---
 
+## Watermarks
+
+Each writable tier has a `high_watermark_pct`, a `low_watermark_pct` and an optional `promote_ceiling_pct`:
+
+- **Demotions** start when a tier goes over its high watermark (or under `min_free_bytes`) and move its coldest aged files down until it reaches the low watermark. A demotion may fill the slower tier up to that tier's high watermark.
+- **Moves into a faster tier** (heat promotions, recalls, upward policy moves) stop at the destination's `promote_ceiling_pct`, which defaults to its low watermark. The room between low and high stays free for new writes (MergerFS, containers) instead of being refilled by promotions. Set it up to the high watermark to fill a tier with hot files instead. Files rescued from a read-only or degraded tier may still fill to the high watermark.
+- **`mover.proactive_drain: true`** also demotes aged cold files from tiers that are between their low and high watermark, down to the low watermark. These moves only go to tiers that stay at or below their own low watermark, so a drain never starts a demotion further down, and they run last so they only use what is left of `max_bytes_per_run`. Their reason in `plan`/events starts with `proactive drain:`.
+
 ## Minimum File Size per Tier
 
 Files smaller than an object store's block size each become one small object, which makes uploads slow and deletes expensive. Set `min_file_size` on a tier to keep the mover from placing them there:
