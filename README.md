@@ -217,6 +217,16 @@ sudo g33k-storage run --config /etc/g33k-storage/config.yaml --max-tier 3
 sudo g33k-storage run --config /etc/g33k-storage/config.yaml --exclude-tiers s3-archive,s3-legacy-ro
 sudo g33k-storage run --config /etc/g33k-storage/config.yaml --include-tiers nvme-hot,sata-ssd,usb-ssd,nas-iscsi
 sudo g33k-storage run --config /etc/g33k-storage/config.yaml --target-tiers sata-ssd,nas-iscsi
+# Never move files INTO sata-ssd this run (it is still scanned and can still be drained as a source;
+# moves that would have landed there fall through to the next rank)
+sudo g33k-storage run --config /etc/g33k-storage/config.yaml --skip-target-tiers sata-ssd
+
+# 5b. Same, but for every plan/run (timer runs too) until the hold expires or is released.
+#     Holds live in target_holds_path (default /var/lib/g33k-storage/target-holds.json).
+sudo g33k-storage hold sata-ssd --for 12h --reason "slow under sustained writes"
+g33k-storage hold list
+sudo g33k-storage release sata-ssd            # or: release --all
+sudo g33k-storage run --ignore-holds          # bypass holds for one invocation
 
 # 6. Generate boot-safe MergerFS fstab entry, live-sync mounted optional tiers once, or keep syncing them
 #    (drops an unresponsive network tier and re-attaches it when it answers again)

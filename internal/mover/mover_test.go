@@ -727,7 +727,7 @@ func TestTargetFilterValidation(t *testing.T) {
 	}
 
 	// 1) --max-tier by tier ID resolves to that tier's rank (3)
-	f1, err := planner.ParseTargetFilter(cfg, "nas-iscsi", nil, nil, nil)
+	f1, err := planner.ParseTargetFilter(cfg, "nas-iscsi", nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected error for --max-tier nas-iscsi: %v", err)
 	}
@@ -739,7 +739,7 @@ func TestTargetFilterValidation(t *testing.T) {
 	}
 
 	// 2) --exclude-tiers by rank (4) resolves both s3-archive and s3-legacy-ro
-	f2, err := planner.ParseTargetFilter(cfg, "", nil, []string{"4"}, nil)
+	f2, err := planner.ParseTargetFilter(cfg, "", nil, []string{"4"}, nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected error for --exclude-tiers 4: %v", err)
 	}
@@ -748,28 +748,43 @@ func TestTargetFilterValidation(t *testing.T) {
 	}
 
 	// 3) Unknown tier ID or rank must fail strictly
-	if _, err := planner.ParseTargetFilter(cfg, "s3-typo", nil, nil, nil); err == nil {
+	if _, err := planner.ParseTargetFilter(cfg, "s3-typo", nil, nil, nil, nil); err == nil {
 		t.Fatalf("expected error for unknown --max-tier")
 	}
-	if _, err := planner.ParseTargetFilter(cfg, "-1", nil, nil, nil); err == nil {
+	if _, err := planner.ParseTargetFilter(cfg, "-1", nil, nil, nil, nil); err == nil {
 		t.Fatalf("expected error for negative --max-tier")
 	}
-	if _, err := planner.ParseTargetFilter(cfg, "", nil, []string{"s3_archive"}, nil); err == nil {
+	if _, err := planner.ParseTargetFilter(cfg, "", nil, []string{"s3_archive"}, nil, nil); err == nil {
 		t.Fatalf("expected error for unknown --exclude-tiers")
 	}
-	if _, err := planner.ParseTargetFilter(cfg, "", nil, []string{"9"}, nil); err == nil {
+	if _, err := planner.ParseTargetFilter(cfg, "", nil, []string{"9"}, nil, nil); err == nil {
 		t.Fatalf("expected error for nonexistent rank in --exclude-tiers")
 	}
-	if _, err := planner.ParseTargetFilter(cfg, "", nil, []string{""}, nil); err == nil {
+	if _, err := planner.ParseTargetFilter(cfg, "", nil, []string{""}, nil, nil); err == nil {
 		t.Fatalf("expected error for empty --exclude-tiers flag")
 	}
 
 	// 4) Contradictory or read-only-only --target-tiers must fail strictly
-	if _, err := planner.ParseTargetFilter(cfg, "", nil, []string{"s3-archive"}, []string{"s3-archive"}); err == nil {
+	if _, err := planner.ParseTargetFilter(cfg, "", nil, []string{"s3-archive"}, []string{"s3-archive"}, nil); err == nil {
 		t.Fatalf("expected error when --target-tiers only names an excluded tier")
 	}
-	if _, err := planner.ParseTargetFilter(cfg, "", nil, nil, []string{"s3-legacy-ro"}); err == nil {
+	if _, err := planner.ParseTargetFilter(cfg, "", nil, nil, []string{"s3-legacy-ro"}, nil); err == nil {
 		t.Fatalf("expected error when --target-tiers only names a read-only tier")
+	}
+
+	// 5) --skip-target-tiers resolves ranks, and may not leave zero writable destinations
+	f5, err := planner.ParseTargetFilter(cfg, "", nil, nil, nil, []string{"1"})
+	if err != nil {
+		t.Fatalf("unexpected error for --skip-target-tiers 1: %v", err)
+	}
+	if got := strings.Join(f5.AllowedTargetTierIDs(cfg), ","); got != "nvme-hot,usb-ssd,nas-iscsi,s3-archive" {
+		t.Fatalf("unexpected allowed targets: %s", got)
+	}
+	if got := strings.Join(f5.ActiveTierIDs(cfg), ","); !strings.Contains(got, "sata-ssd") {
+		t.Fatalf("skipped target must stay active as a source, got %s", got)
+	}
+	if _, err := planner.ParseTargetFilter(cfg, "", nil, nil, nil, []string{"0,1,2,3,4"}); err == nil {
+		t.Fatalf("expected error when --skip-target-tiers leaves no writable destination")
 	}
 }
 
@@ -886,7 +901,7 @@ func TestTargetFilterIsolatesBrokenJuiceFSAndAllowsNVMeDemotion(t *testing.T) {
 
 	t.Run("max-tier skips S3 completely and demotes NVMe", func(t *testing.T) {
 		cfg, st, t0, t1, t2, t3, t4 := setup(t)
-		filter, err := planner.ParseTargetFilter(cfg, "3", nil, nil, nil)
+		filter, err := planner.ParseTargetFilter(cfg, "3", nil, nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -926,7 +941,7 @@ func TestTargetFilterIsolatesBrokenJuiceFSAndAllowsNVMeDemotion(t *testing.T) {
 	t.Run("exclude-tiers bypasses intermediate and S3 tiers cleanly", func(t *testing.T) {
 		cfg, st, t0, t1, t2, t3, t4 := setup(t)
 		// Exclude sata-ssd, usb-ssd, and s3-archive -> nvme-hot should waterfall straight to nas-iscsi once given headroom
-		filter, err := planner.ParseTargetFilter(cfg, "", nil, []string{"sata-ssd,usb-ssd", "s3-archive"}, nil)
+		filter, err := planner.ParseTargetFilter(cfg, "", nil, []string{"sata-ssd,usb-ssd", "s3-archive"}, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -961,7 +976,7 @@ func TestTargetFilterIsolatesBrokenJuiceFSAndAllowsNVMeDemotion(t *testing.T) {
 
 	t.Run("include-tiers restricts participating tiers", func(t *testing.T) {
 		cfg, st, t0, t1, t2, t3, t4 := setup(t)
-		filter, err := planner.ParseTargetFilter(cfg, "", []string{"nvme-hot,sata-ssd"}, nil, nil)
+		filter, err := planner.ParseTargetFilter(cfg, "", []string{"nvme-hot,sata-ssd"}, nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -981,7 +996,7 @@ func TestTargetFilterIsolatesBrokenJuiceFSAndAllowsNVMeDemotion(t *testing.T) {
 	t.Run("target-tiers restricts only destinations while keeping sources active", func(t *testing.T) {
 		cfg, st, t0, t1, t2, t3, t4 := setup(t)
 		// Allow moves ONLY into usb-ssd (and exclude broken s3-archive) -> nvme-hot skips sata-ssd and demotes into usb-ssd!
-		filter, err := planner.ParseTargetFilter(cfg, "", nil, []string{"s3-archive"}, []string{"usb-ssd"})
+		filter, err := planner.ParseTargetFilter(cfg, "", nil, []string{"s3-archive"}, []string{"usb-ssd"}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -995,6 +1010,32 @@ func TestTargetFilterIsolatesBrokenJuiceFSAndAllowsNVMeDemotion(t *testing.T) {
 		}
 		if len(plan.Moves) != 1 || plan.Moves[0].SrcTierID != "nvme-hot" || plan.Moves[0].DstTierID != "usb-ssd" {
 			t.Fatalf("expected nvme-hot -> usb-ssd when --target-tiers=usb-ssd, got %+v", plan.Moves)
+		}
+	})
+
+	t.Run("skip-target-tiers passes over a tier as destination but keeps it active", func(t *testing.T) {
+		cfg, st, t0, t1, t2, t3, t4 := setup(t)
+		// sata-ssd (rank 1) is skipped as a destination -> nvme-hot demotes to the next rank, usb-ssd.
+		filter, err := planner.ParseTargetFilter(cfg, "", nil, []string{"s3-archive"}, nil, []string{"sata-ssd"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{
+			InspectMount: makeInspector(t, t0, t1, t2, t3, t4, t4),
+			Filter:       filter,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Moves) != 1 || plan.Moves[0].SrcTierID != "nvme-hot" || plan.Moves[0].DstTierID != "usb-ssd" {
+			t.Fatalf("expected nvme-hot -> usb-ssd when --skip-target-tiers=sata-ssd, got %+v", plan.Moves)
+		}
+		sata := plan.Tiers[1]
+		if sata.Tier.ID != "sata-ssd" || sata.FilteredOut || !sata.TargetExcluded || sata.Usage.TotalBytes == 0 {
+			t.Fatalf("expected sata-ssd scanned but excluded as target, got %+v", sata)
+		}
+		if got := filter.String(); got != "exclude=[s3-archive] skip_targets=[sata-ssd]" {
+			t.Fatalf("unexpected filter string %q", got)
 		}
 	})
 }
