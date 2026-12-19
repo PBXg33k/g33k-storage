@@ -92,6 +92,7 @@ type RunPlanned struct {
 
 // MoveInfo describes one move. Hardlinked names move together and share one event.
 type MoveInfo struct {
+	Op      int    `json:"op,omitempty"` // 1-based move index within the run, matching move_start to its outcome
 	Kind    string `json:"kind"`
 	Reason  string `json:"reason"`
 	Rule    string `json:"rule"`
@@ -102,6 +103,11 @@ type MoveInfo struct {
 	Size    int64  `json:"size"`
 	Paths   []Path `json:"paths"`
 	Rescue  bool   `json:"rescue,omitempty"` // copied off a read-only tier, the source remains
+}
+
+type MoveStart struct {
+	Header
+	MoveInfo
 }
 
 type Move struct {
@@ -120,7 +126,8 @@ type MoveFailed struct {
 const (
 	SkipOpen            = "open"
 	SkipTierUnavailable = "tier_unavailable"
-	SkipStopped         = "stopped" // copy aborted by SIGTERM or SIGINT
+	SkipStopped         = "stopped"  // copy aborted by SIGTERM or SIGINT
+	SkipNoSpace         = "no_space" // destination headroom was not freed because an earlier drain move failed or was skipped
 )
 
 type MoveSkipped struct {
@@ -139,17 +146,18 @@ const (
 
 type RunEnd struct {
 	Header
-	Status       string `json:"status"`
-	Stage        string `json:"stage"` // last stage reached: open_db, plan, execute
-	Error        string `json:"error,omitempty"`
-	ExitCode     int    `json:"exit_code"`
-	Attempted    int    `json:"attempted"`
-	Succeeded    int    `json:"succeeded"`
-	SkippedOpen  int    `json:"skipped_open"`
-	SkippedOther int    `json:"skipped_other"`
-	Failed       int    `json:"failed"`
-	BytesMoved   uint64 `json:"bytes_moved"`
-	DurationMS   int64  `json:"duration_ms"`
+	Status          string `json:"status"`
+	Stage           string `json:"stage"` // last stage reached: open_db, plan, execute
+	Error           string `json:"error,omitempty"`
+	ExitCode        int    `json:"exit_code"`
+	Attempted       int    `json:"attempted"`
+	Succeeded       int    `json:"succeeded"`
+	SkippedOpen     int    `json:"skipped_open"`
+	SkippedOther    int    `json:"skipped_other"`
+	Failed          int    `json:"failed"`
+	BytesMoved      uint64 `json:"bytes_moved"`
+	PeakConcurrency int    `json:"peak_concurrency,omitempty"`
+	DurationMS      int64  `json:"duration_ms"`
 }
 
 // UnitResult is written by a service's ExecStopPost. It covers failures that happen before a run can
@@ -169,6 +177,7 @@ type TierUsage struct {
 
 func (*RunStart) eventType() string    { return "run_start" }
 func (*RunPlanned) eventType() string  { return "run_planned" }
+func (*MoveStart) eventType() string   { return "move_start" }
 func (*Move) eventType() string        { return "move" }
 func (*MoveFailed) eventType() string  { return "move_failed" }
 func (*MoveSkipped) eventType() string { return "move_skipped" }

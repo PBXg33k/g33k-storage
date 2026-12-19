@@ -16,12 +16,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/dustin/go-humanize"
 	"github.com/PBXg33k/g33k-storage/internal/config"
 	"github.com/PBXg33k/g33k-storage/internal/events"
 	"github.com/PBXg33k/g33k-storage/internal/planner"
 	"github.com/PBXg33k/g33k-storage/internal/store"
 	"github.com/PBXg33k/g33k-storage/internal/tiercheck"
+	"github.com/dustin/go-humanize"
 	"golang.org/x/sys/unix"
 	"lukechampine.com/blake3"
 )
@@ -32,22 +32,27 @@ type devIno struct {
 }
 
 type Summary struct {
-	Attempted    int
-	Succeeded    int
-	SkippedOpen  int
-	SkippedOther int
-	Failed       int
-	BytesMoved   uint64
-	Drained      bool // stopped between moves because a drain was requested
+	Attempted       int
+	Succeeded       int
+	SkippedOpen     int
+	SkippedOther    int
+	Failed          int
+	BytesMoved      uint64
+	PeakConcurrency int
+	Drained         bool // stopped between moves because a drain was requested
 }
 
 type Options struct {
 	DryRun bool
-	// Drain, once closed, finishes the move in progress and starts no more. Unlike cancelling ctx it
+	// Drain, once closed, finishes moves in progress and starts no more. Unlike cancelling ctx it
 	// is not an error.
 	Drain <-chan struct{}
 	// Events records every move. May be nil; dry runs record nothing.
 	Events *events.Emitter
+	// MaxConcurrent overrides cfg.Mover.MaxConcurrentMoves when > 0.
+	MaxConcurrent int
+	// BeforeMove, when non-nil, runs inside each worker right before copying op (used by tests to synchronize).
+	BeforeMove func(ctx context.Context, op planner.MoveOp)
 }
 
 var tmpSeq uint64
@@ -114,67 +119,293 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 
 	var pausedBees []string
 	if !dryRun && cfg.Mover.PauseBeesDuringMove {
-		pausedBees = pauseActiveBees(cfg, filteredOutTier)
+		skipBees := make(map[string]bool, len(cfg.Tiers))
+		touched := make(map[string]bool, len(cfg.Tiers))
+		for _, op := range plan.Moves {
+			touched[op.SrcTierID] = true
+			touched[op.DstTierID] = true
+		}
+		for _, t := range cfg.Tiers {
+			if filteredOutTier[t.ID] || !touched[t.ID] {
+				skipBees[t.ID] = true
+			}
+		}
+		pausedBees = pauseActiveBees(cfg, skipBees)
 		defer resumeBees(pausedBees)
 	}
 
-	buf := make([]byte, 4*1024*1024) // 4 MiB streaming buffer
-	for _, op := range plan.Moves {
-		select {
-		case <-ctx.Done():
-			return sum, ctx.Err()
-		default:
+	maxWorkers := cfg.EffectiveMaxConcurrentMoves()
+	if opts.MaxConcurrent > 0 {
+		maxWorkers = opts.MaxConcurrent
+	}
+	if dryRun || maxWorkers < 1 {
+		maxWorkers = 1
+	}
+	if maxWorkers > len(plan.Moves) {
+		maxWorkers = len(plan.Moves)
+	}
+
+	ioGroupOf := func(tierID string) string {
+		if t, ok := tiersByID[tierID]; ok {
+			return t.EffectiveIOGroup()
 		}
-		if draining() {
-			sum.Drained = true
-			return sum, nil
+		return tierID
+	}
+
+	type tierSpace struct {
+		totalBytes       uint64
+		minFreeBytes     uint64
+		highWatermarkPct float64
+		liveUsed         uint64
+		inFlightIn       uint64
+		unfreedDrain     uint64
+	}
+	spaceByID := make(map[string]*tierSpace, len(plan.Tiers))
+	for _, s := range plan.Tiers {
+		if !s.Missing && !s.FilteredOut && s.Usage.TotalBytes > 0 {
+			spaceByID[s.Tier.ID] = &tierSpace{
+				totalBytes:       s.Usage.TotalBytes,
+				minFreeBytes:     s.Tier.MinFreeBytesParsed,
+				highWatermarkPct: s.Tier.HighWatermarkPct,
+				liveUsed:         s.Usage.UsedBytes,
+			}
+		}
+	}
+	moveBytes := func(op planner.MoveOp) uint64 {
+		if op.Group.Size <= 0 {
+			return 0
+		}
+		return uint64(op.Group.Size)
+	}
+	dstFitsNow := func(dstID string, sz uint64) (fits bool, tracked bool) {
+		ts, ok := spaceByID[dstID]
+		if !ok {
+			return true, false
+		}
+		if sz == 0 {
+			return true, true
+		}
+		newUsed := ts.liveUsed + ts.inFlightIn + sz
+		if newUsed > ts.totalBytes {
+			return false, true
+		}
+		if ts.minFreeBytes > 0 && ts.totalBytes-newUsed < ts.minFreeBytes {
+			return false, true
+		}
+		newPct := (float64(newUsed) / float64(ts.totalBytes)) * 100.0
+		return newPct <= ts.highWatermarkPct, true
+	}
+	recordUnfreedDrain := func(op planner.MoveOp) {
+		if op.RescueReadOnly || op.Group.Size <= 0 {
+			return
+		}
+		if ts, ok := spaceByID[op.SrcTierID]; ok {
+			ts.unfreedDrain += uint64(op.Group.Size)
+		}
+	}
+
+	type queuedMove struct {
+		idx int
+	}
+	type pairKey struct {
+		src, dst string
+	}
+	type pairQueue struct {
+		key   pairKey
+		items []queuedMove
+	}
+	var queues []*pairQueue
+	queueByPair := make(map[pairKey]*pairQueue)
+	for i, op := range plan.Moves {
+		k := pairKey{src: op.SrcTierID, dst: op.DstTierID}
+		q, ok := queueByPair[k]
+		if !ok {
+			q = &pairQueue{key: k}
+			queueByPair[k] = q
+			queues = append(queues, q)
+		}
+		q.items = append(q.items, queuedMove{idx: i})
+	}
+	pendingCount := len(plan.Moves)
+
+	type inFlightMove struct {
+		idx int
+		op  planner.MoveOp
+	}
+	inFlight := make(map[int]inFlightMove, maxWorkers)
+
+	type groupLock struct {
+		readers int
+		writing bool
+	}
+	groupMaxReads := cfg.IOGroupMaxConcurrentReads()
+	maxReadsOf := func(group string) int {
+		if r := groupMaxReads[group]; r > 1 {
+			return r
+		}
+		return 1
+	}
+	groupState := make(map[string]groupLock, len(cfg.Tiers))
+	canReadGroup := func(group string) bool {
+		st := groupState[group]
+		return !st.writing && st.readers < maxReadsOf(group)
+	}
+	canAcquireGroups := func(srcGroup, dstGroup string) bool {
+		stSrc := groupState[srcGroup]
+		if srcGroup == dstGroup {
+			return !stSrc.writing && stSrc.readers == 0
+		}
+		if stSrc.writing || stSrc.readers >= maxReadsOf(srcGroup) {
+			return false
+		}
+		stDst := groupState[dstGroup]
+		return !stDst.writing && stDst.readers == 0
+	}
+	acquireGroups := func(srcGroup, dstGroup string) {
+		if srcGroup == dstGroup {
+			st := groupState[srcGroup]
+			st.writing = true
+			groupState[srcGroup] = st
+			return
+		}
+		stSrc := groupState[srcGroup]
+		stSrc.readers++
+		groupState[srcGroup] = stSrc
+
+		stDst := groupState[dstGroup]
+		stDst.writing = true
+		groupState[dstGroup] = stDst
+	}
+	releaseGroups := func(srcGroup, dstGroup string) {
+		if srcGroup == dstGroup {
+			st := groupState[srcGroup]
+			st.writing = false
+			if st.readers == 0 {
+				delete(groupState, srcGroup)
+			} else {
+				groupState[srcGroup] = st
+			}
+			return
+		}
+		stSrc := groupState[srcGroup]
+		if stSrc.readers > 0 {
+			stSrc.readers--
+		}
+		if !stSrc.writing && stSrc.readers == 0 {
+			delete(groupState, srcGroup)
+		} else {
+			groupState[srcGroup] = stSrc
 		}
 
-		sum.Attempted++
-		srcTier, okSrc := tiersByID[op.SrcTierID]
-		dstTier, okDst := tiersByID[op.DstTierID]
-		info := moveInfo(op, tiersByID)
-		if !okSrc || !okDst || dstTier.ReadOnly || filteredOutTier[op.SrcTierID] || targetExcludedTier[op.DstTierID] {
-			sum.SkippedOther++
-			ev.Emit(&events.MoveSkipped{MoveInfo: info, Skip: events.SkipTierUnavailable})
-			continue
+		stDst := groupState[dstGroup]
+		stDst.writing = false
+		if stDst.readers == 0 {
+			delete(groupState, dstGroup)
+		} else {
+			groupState[dstGroup] = stDst
+		}
+	}
+
+	hasEarlierUnfinishedDrain := func(candidateIdx int, tierID string) bool {
+		for _, w := range inFlight {
+			if w.idx < candidateIdx && w.op.SrcTierID == tierID && !w.op.RescueReadOnly && w.op.Group.Size > 0 {
+				return true
+			}
+		}
+		for _, q := range queues {
+			if q.key.src != tierID || len(q.items) == 0 {
+				continue
+			}
+			for _, m := range q.items {
+				if m.idx >= candidateIdx {
+					break
+				}
+				op := plan.Moves[m.idx]
+				if !op.RescueReadOnly && op.Group.Size > 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	var bufPool [][]byte
+	takeBuf := func() []byte {
+		if n := len(bufPool); n > 0 {
+			b := bufPool[n-1]
+			bufPool = bufPool[:n-1]
+			return b
+		}
+		return make([]byte, 4*1024*1024) // 4 MiB streaming buffer per active worker
+	}
+	putBuf := func(b []byte) {
+		bufPool = append(bufPool, b)
+	}
+
+	type moveResult struct {
+		idx        int
+		op         planner.MoveOp
+		srcGroup   string
+		dstGroup   string
+		buf        []byte
+		digestHex  string
+		durationMS int64
+		err        error
+	}
+	doneCh := make(chan moveResult, maxWorkers)
+	activeWorkers := 0
+	stopDispatch := false
+	canceledRun := false
+
+	handleResult := func(res moveResult) {
+		activeWorkers--
+		delete(inFlight, res.idx)
+		releaseGroups(res.srcGroup, res.dstGroup)
+		putBuf(res.buf)
+
+		op := res.op
+		sz := moveBytes(op)
+		if ts, ok := spaceByID[op.DstTierID]; ok {
+			if ts.inFlightIn >= sz {
+				ts.inFlightIn -= sz
+			} else {
+				ts.inFlightIn = 0
+			}
 		}
 
-		if openSet[devIno{dev: op.Group.Dev, ino: op.Group.Ino}] {
-			log.Printf("[mover] SKIP open file (%s -> %s): %s", op.SrcTierID, op.DstTierID, op.Group.RelPaths[0])
-			sum.SkippedOpen++
-			ev.Emit(&events.MoveSkipped{MoveInfo: info, Skip: events.SkipOpen})
-			continue
-		}
-
-		if dryRun {
-			log.Printf("[mover] DRY-RUN %s (%s -> %s, %s): %s [%s]",
-				op.Kind, op.SrcTierID, op.DstTierID,
-				humanize.IBytes(uint64(op.Group.Size)),
-				strings.Join(op.Group.RelPaths, " + "), op.Reason)
-			sum.Succeeded++
-			sum.BytesMoved += uint64(op.Group.Size)
-			continue
-		}
-
-		started := time.Now()
-		digestHex, err := moveInodeGroup(ctx, cfg, srcTier, dstTier, op, buf)
-		if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		info := moveInfo(res.idx, op, tiersByID)
+		if res.err != nil && ctx.Err() != nil && errors.Is(res.err, ctx.Err()) {
 			log.Printf("[mover] stopped while copying %s (%s -> %s), source left in place", op.Group.RelPaths[0], op.SrcTierID, op.DstTierID)
 			sum.SkippedOther++
+			recordUnfreedDrain(op)
 			ev.Emit(&events.MoveSkipped{MoveInfo: info, Skip: events.SkipStopped})
-			return sum, ctx.Err()
+			canceledRun = true
+			return
 		}
-		if err != nil {
-			log.Printf("[mover] ERROR moving %s (%s -> %s): %v", op.Group.RelPaths[0], op.SrcTierID, op.DstTierID, err)
+		if res.err != nil {
+			log.Printf("[mover] ERROR moving %s (%s -> %s): %v", op.Group.RelPaths[0], op.SrcTierID, op.DstTierID, res.err)
 			sum.Failed++
-			ev.Emit(&events.MoveFailed{MoveInfo: info, DurationMS: time.Since(started).Milliseconds(), Error: err.Error()})
-			continue
+			recordUnfreedDrain(op)
+			ev.Emit(&events.MoveFailed{MoveInfo: info, DurationMS: res.durationMS, Error: res.err.Error()})
+			return
+		}
+
+		if ts, ok := spaceByID[op.DstTierID]; ok {
+			ts.liveUsed += sz
+		}
+		if !op.RescueReadOnly {
+			if ts, ok := spaceByID[op.SrcTierID]; ok {
+				if ts.liveUsed >= sz {
+					ts.liveUsed -= sz
+				} else {
+					ts.liveUsed = 0
+				}
+			}
 		}
 
 		sum.Succeeded++
-		sum.BytesMoved += uint64(op.Group.Size)
-		ev.Emit(&events.Move{MoveInfo: info, DurationMS: time.Since(started).Milliseconds()})
+		sum.BytesMoved += sz
+		ev.Emit(&events.Move{MoveInfo: info, DurationMS: res.durationMS})
 
 		if st != nil {
 			for _, rp := range op.Group.RelPaths {
@@ -183,19 +414,19 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 						log.Printf("[mover] state DB: delete hash %s: %v", rp, err)
 					}
 				}
-				if digestHex != "" {
+				if res.digestHex != "" {
 					mtimeNs := op.Group.MtimeSec*1e9 + op.Group.MtimeNsec
 					if err := st.UpsertHash(store.HashRecord{
 						TierID:  op.DstTierID,
 						RelPath: rp,
 						Size:    op.Group.Size,
 						MtimeNs: mtimeNs,
-						Blake3:  digestHex,
+						Blake3:  res.digestHex,
 					}); err != nil {
 						log.Printf("[mover] state DB: record hash %s: %v", rp, err)
 					}
 				}
-				if err := st.RecordMove(string(op.Kind), rp, op.SrcTierID, op.DstTierID, op.Group.Size, digestHex); err != nil {
+				if err := st.RecordMove(string(op.Kind), rp, op.SrcTierID, op.DstTierID, op.Group.Size, res.digestHex); err != nil {
 					log.Printf("[mover] state DB: record move %s: %v", rp, err)
 				}
 			}
@@ -203,14 +434,247 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 
 		log.Printf("[mover] OK %s %s -> %s (%s): %s",
 			op.Kind, op.SrcTierID, op.DstTierID,
-			humanize.IBytes(uint64(op.Group.Size)),
+			humanize.IBytes(sz),
 			strings.Join(op.Group.RelPaths, " + "))
 	}
 
+	type candidateKind uint8
+	const (
+		candBlocked candidateKind = iota
+		candRunOrSkip
+		candSkipNoSpace
+	)
+	spaceStatus := func(idx int, op planner.MoveOp) candidateKind {
+		sz := moveBytes(op)
+		if sz == 0 {
+			return candRunOrSkip
+		}
+		fits, tracked := dstFitsNow(op.DstTierID, sz)
+		if tracked {
+			if fits {
+				return candRunOrSkip
+			}
+			if hasEarlierUnfinishedDrain(idx, op.DstTierID) {
+				return candBlocked
+			}
+			if spaceByID[op.DstTierID].unfreedDrain > 0 {
+				return candSkipNoSpace
+			}
+			return candRunOrSkip
+		}
+		if hasEarlierUnfinishedDrain(idx, op.DstTierID) {
+			return candBlocked
+		}
+		return candRunOrSkip
+	}
+	// hasReadyEarlierWriter prevents overlapping multi-reader streams on targetGroup from starving
+	// an earlier-planned move that is otherwise ready to write into targetGroup once active readers finish.
+	var hasReadyEarlierWriter func(candidateIdx int, targetGroup string) bool
+	hasReadyEarlierWriter = func(candidateIdx int, targetGroup string) bool {
+		if groupState[targetGroup].readers == 0 {
+			return false
+		}
+		for _, q := range queues {
+			if len(q.items) == 0 {
+				continue
+			}
+			wIdx := q.items[0].idx
+			if wIdx >= candidateIdx {
+				continue
+			}
+			wOp := plan.Moves[wIdx]
+			if ioGroupOf(wOp.DstTierID) != targetGroup {
+				continue
+			}
+			wSrcGroup := ioGroupOf(wOp.SrcTierID)
+			if wSrcGroup != targetGroup && (!canReadGroup(wSrcGroup) || hasReadyEarlierWriter(wIdx, wSrcGroup)) {
+				continue
+			}
+			if spaceStatus(wIdx, wOp) == candBlocked {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+	classifyHead := func(q *pairQueue) candidateKind {
+		if len(q.items) == 0 {
+			return candBlocked
+		}
+		idx := q.items[0].idx
+		op := plan.Moves[idx]
+		srcGroup := ioGroupOf(op.SrcTierID)
+		dstGroup := ioGroupOf(op.DstTierID)
+		if !canAcquireGroups(srcGroup, dstGroup) {
+			return candBlocked
+		}
+		if srcGroup != dstGroup && hasReadyEarlierWriter(idx, srcGroup) {
+			return candBlocked
+		}
+		return spaceStatus(idx, op)
+	}
+
+	for pendingCount > 0 || activeWorkers > 0 {
+		if !stopDispatch {
+			for pendingCount > 0 && activeWorkers < maxWorkers {
+				if ctx.Err() != nil {
+					stopDispatch = true
+					canceledRun = true
+					break
+				}
+				if draining() {
+					sum.Drained = true
+					stopDispatch = true
+					break
+				}
+
+				bestQ := -1
+				bestIdx := len(plan.Moves)
+				var bestKind candidateKind
+				for qi, q := range queues {
+					if len(q.items) == 0 || q.items[0].idx >= bestIdx {
+						continue
+					}
+					if kind := classifyHead(q); kind != candBlocked {
+						bestQ = qi
+						bestIdx = q.items[0].idx
+						bestKind = kind
+					}
+				}
+				if bestQ < 0 {
+					break
+				}
+
+				q := queues[bestQ]
+				item := q.items[0]
+				q.items = q.items[1:]
+				pendingCount--
+
+				op := plan.Moves[item.idx]
+				sz := moveBytes(op)
+				sum.Attempted++
+				srcTier, okSrc := tiersByID[op.SrcTierID]
+				dstTier, okDst := tiersByID[op.DstTierID]
+				info := moveInfo(item.idx, op, tiersByID)
+
+				if !okSrc || !okDst || dstTier.ReadOnly || filteredOutTier[op.SrcTierID] || targetExcludedTier[op.DstTierID] {
+					sum.SkippedOther++
+					recordUnfreedDrain(op)
+					ev.Emit(&events.MoveSkipped{MoveInfo: info, Skip: events.SkipTierUnavailable})
+					continue
+				}
+				if bestKind == candSkipNoSpace {
+					log.Printf("[mover] SKIP insufficient destination headroom (%s -> %s, %s): %s",
+						op.SrcTierID, op.DstTierID, humanize.IBytes(sz), op.Group.RelPaths[0])
+					sum.SkippedOther++
+					recordUnfreedDrain(op)
+					ev.Emit(&events.MoveSkipped{MoveInfo: info, Skip: events.SkipNoSpace})
+					continue
+				}
+				if openSet[devIno{dev: op.Group.Dev, ino: op.Group.Ino}] {
+					log.Printf("[mover] SKIP open file (%s -> %s): %s", op.SrcTierID, op.DstTierID, op.Group.RelPaths[0])
+					sum.SkippedOpen++
+					recordUnfreedDrain(op)
+					ev.Emit(&events.MoveSkipped{MoveInfo: info, Skip: events.SkipOpen})
+					continue
+				}
+				if dryRun {
+					log.Printf("[mover] DRY-RUN %s (%s -> %s, %s): %s [%s]",
+						op.Kind, op.SrcTierID, op.DstTierID,
+						humanize.IBytes(sz),
+						strings.Join(op.Group.RelPaths, " + "), op.Reason)
+					if ts, ok := spaceByID[op.DstTierID]; ok {
+						ts.liveUsed += sz
+					}
+					if !op.RescueReadOnly {
+						if ts, ok := spaceByID[op.SrcTierID]; ok {
+							if ts.liveUsed >= sz {
+								ts.liveUsed -= sz
+							} else {
+								ts.liveUsed = 0
+							}
+						}
+					}
+					sum.Succeeded++
+					sum.BytesMoved += sz
+					if sum.PeakConcurrency < 1 {
+						sum.PeakConcurrency = 1
+					}
+					continue
+				}
+
+				srcGroup := ioGroupOf(op.SrcTierID)
+				dstGroup := ioGroupOf(op.DstTierID)
+				acquireGroups(srcGroup, dstGroup)
+				if ts, ok := spaceByID[op.DstTierID]; ok {
+					ts.inFlightIn += sz
+				}
+				inFlight[item.idx] = inFlightMove{idx: item.idx, op: op}
+				activeWorkers++
+				if activeWorkers > sum.PeakConcurrency {
+					sum.PeakConcurrency = activeWorkers
+				}
+				ev.Emit(&events.MoveStart{MoveInfo: info})
+				buf := takeBuf()
+
+				go func(idx int, op planner.MoveOp, srcTier, dstTier config.TierConfig, srcGroup, dstGroup string, buf []byte) {
+					if opts.BeforeMove != nil {
+						opts.BeforeMove(ctx, op)
+					}
+					started := time.Now()
+					var digestHex string
+					var err error
+					if ctx.Err() != nil {
+						err = ctx.Err()
+					} else {
+						digestHex, err = moveInodeGroup(ctx, cfg, srcTier, dstTier, op, buf)
+					}
+					doneCh <- moveResult{
+						idx:        idx,
+						op:         op,
+						srcGroup:   srcGroup,
+						dstGroup:   dstGroup,
+						buf:        buf,
+						digestHex:  digestHex,
+						durationMS: time.Since(started).Milliseconds(),
+						err:        err,
+					}
+				}(item.idx, op, srcTier, dstTier, srcGroup, dstGroup, buf)
+			}
+		}
+
+		if activeWorkers == 0 {
+			break
+		}
+
+		if !stopDispatch {
+			select {
+			case res := <-doneCh:
+				handleResult(res)
+			case <-opts.Drain:
+				if pendingCount > 0 {
+					sum.Drained = true
+				}
+				stopDispatch = true
+			case <-ctx.Done():
+				if pendingCount > 0 {
+					canceledRun = true
+				}
+				stopDispatch = true
+			}
+		} else {
+			res := <-doneCh
+			handleResult(res)
+		}
+	}
+
+	if canceledRun && ctx.Err() != nil {
+		return sum, ctx.Err()
+	}
 	return sum, nil
 }
 
-func moveInfo(op planner.MoveOp, tiers map[string]config.TierConfig) events.MoveInfo {
+func moveInfo(idx int, op planner.MoveOp, tiers map[string]config.TierConfig) events.MoveInfo {
 	rank := func(id string) int {
 		if t, ok := tiers[id]; ok {
 			return t.Rank
@@ -222,7 +686,7 @@ func moveInfo(op planner.MoveOp, tiers map[string]config.TierConfig) events.Move
 		paths[i] = events.Path(p)
 	}
 	return events.MoveInfo{
-		Kind: string(op.Kind), Reason: op.Reason, Rule: op.Group.MatchedRule,
+		Op: idx + 1, Kind: string(op.Kind), Reason: op.Reason, Rule: op.Group.MatchedRule,
 		Src: op.SrcTierID, SrcRank: rank(op.SrcTierID), Dst: op.DstTierID, DstRank: rank(op.DstTierID),
 		Size: op.Group.Size, Paths: paths, Rescue: op.RescueReadOnly,
 	}

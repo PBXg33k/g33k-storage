@@ -15,7 +15,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/dustin/go-humanize"
 	"github.com/PBXg33k/g33k-storage/internal/audit"
 	"github.com/PBXg33k/g33k-storage/internal/btrfs"
 	"github.com/PBXg33k/g33k-storage/internal/config"
@@ -26,6 +25,7 @@ import (
 	"github.com/PBXg33k/g33k-storage/internal/store"
 	"github.com/PBXg33k/g33k-storage/internal/tiercheck"
 	"github.com/PBXg33k/g33k-storage/internal/tierstat"
+	"github.com/dustin/go-humanize"
 )
 
 const defaultConfigPath = "/etc/g33k-storage/config.yaml"

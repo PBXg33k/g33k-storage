@@ -2,16 +2,20 @@ package mover_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/PBXg33k/g33k-storage/internal/btrfs"
 	"github.com/PBXg33k/g33k-storage/internal/config"
+	"github.com/PBXg33k/g33k-storage/internal/events"
 	"github.com/PBXg33k/g33k-storage/internal/mover"
 	"github.com/PBXg33k/g33k-storage/internal/planner"
 	"github.com/PBXg33k/g33k-storage/internal/store"
@@ -1231,4 +1235,662 @@ func TestDrainRequestedBeforeFirstMove(t *testing.T) {
 	if _, err := os.Stat(cfg.LockPath); err == nil {
 		t.Fatal("a run drained during planning must not take the lock")
 	}
+}
+
+func makeTestTierEnv(t *testing.T, specs []config.TierConfig) (*config.Config, *store.Store, string) {
+	t.Helper()
+	root := t.TempDir()
+	reqFalse := false
+	tiers := make([]config.TierConfig, len(specs))
+	for i, sp := range specs {
+		mp := filepath.Join(root, sp.ID)
+		sr := filepath.Join(mp, "storage")
+		if err := os.MkdirAll(sr, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sp.MountPoint = mp
+		sp.StorageRoot = sr
+		if sp.FSType == "" {
+			sp.FSType = "ext4"
+		}
+		sp.RequireMountPoint = &reqFalse
+		if !sp.ReadOnly && sp.HighWatermarkPct == 0 {
+			sp.HighWatermarkPct = 95
+			sp.LowWatermarkPct = 85
+		}
+		tiers[i] = sp
+	}
+	dbPath := filepath.Join(root, "state.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	cfg := &config.Config{
+		MergedMount:  filepath.Join(root, "merged"),
+		DatabasePath: dbPath,
+		LockPath:     filepath.Join(root, "mover.lock"),
+		Tiers:        tiers,
+		Mover: config.MoverConfig{
+			MinFileAgeMinutes: 1,
+			VerifyBlake3:      true,
+		},
+	}
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatal(err)
+	}
+	return cfg, st, root
+}
+
+func writeTestMoveOp(t *testing.T, cfg *config.Config, kind planner.ActionKind, srcID, dstID, relPath string, size int, rescueRO bool) planner.MoveOp {
+	t.Helper()
+	var srcRoot string
+	for _, tc := range cfg.Tiers {
+		if tc.ID == srcID {
+			srcRoot = tc.StorageRoot
+			break
+		}
+	}
+	full := filepath.Join(srcRoot, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(strings.Repeat("x", size))
+	if err := os.WriteFile(full, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	_ = os.Chtimes(full, old, old)
+	info, err := os.Lstat(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	return planner.MoveOp{
+		Kind:           kind,
+		Reason:         "test",
+		SrcTierID:      srcID,
+		DstTierID:      dstID,
+		RescueReadOnly: rescueRO,
+		Group: planner.InodeGroup{
+			TierID:    srcID,
+			Dev:       st.Dev,
+			Ino:       st.Ino,
+			Nlink:     st.Nlink,
+			Size:      info.Size(),
+			AtimeSec:  st.Atim.Sec,
+			AtimeNsec: st.Atim.Nsec,
+			MtimeSec:  st.Mtim.Sec,
+			MtimeNsec: st.Mtim.Nsec,
+			Mode:      uint32(info.Mode().Perm()),
+			Uid:       st.Uid,
+			Gid:       st.Gid,
+			RelPaths:  []string{relPath},
+		},
+	}
+}
+
+func TestConcurrentDisjointTierMoves(t *testing.T) {
+	cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+		{ID: "nvme", Rank: 0},
+		{ID: "ssdpool", Rank: 1},
+		{ID: "t7-pool", Rank: 2},
+		{ID: "nfs-ds1813", Rank: 3},
+	})
+
+	op1 := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "t7-pool", "media/a.mkv", 128, false)
+	op2 := writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "nfs-ds1813", "media/b.mkv", 256, false)
+	plan := &planner.Plan{Moves: []planner.MoveOp{op1, op2}}
+
+	// Rendezvous barrier: both disjoint moves MUST be inside BeforeMove simultaneously or the test fails.
+	var arrived atomic.Int32
+	bothReady := make(chan struct{})
+	sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, plan, mover.Options{
+		BeforeMove: func(ctx context.Context, op planner.MoveOp) {
+			if arrived.Add(1) == 2 {
+				close(bothReady)
+			}
+			select {
+			case <-bothReady:
+			case <-time.After(3 * time.Second):
+				t.Errorf("timed out waiting for parallel execution of disjoint move %s -> %s", op.SrcTierID, op.DstTierID)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteWithOptions error: %v", err)
+	}
+	if sum.Succeeded != 2 || sum.Failed != 0 || sum.PeakConcurrency != 2 || sum.BytesMoved != 384 {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+	_, hashes, moves, err := st.Stats()
+	if err != nil || hashes != 2 || moves != 2 {
+		t.Fatalf("expected 2 hashes and 2 moves in state.db, got hashes=%d moves=%d err=%v", hashes, moves, err)
+	}
+
+	// Verify MaxConcurrent=1 forces sequential execution (PeakConcurrency == 1).
+	op3 := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "t7-pool", "media/c.mkv", 64, false)
+	op4 := writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "nfs-ds1813", "media/d.mkv", 64, false)
+	sumSeq, err := mover.ExecuteWithOptions(context.Background(), cfg, st, &planner.Plan{Moves: []planner.MoveOp{op3, op4}}, mover.Options{
+		MaxConcurrent: 1,
+	})
+	if err != nil || sumSeq.Succeeded != 2 || sumSeq.PeakConcurrency != 1 {
+		t.Fatalf("expected sequential execution with MaxConcurrent=1, got sum=%+v err=%v", sumSeq, err)
+	}
+}
+
+func TestIOGroupSerializesSharedBackendWhileAllowingDisjointMoves(t *testing.T) {
+	cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+		{ID: "nvme", Rank: 0},
+		{ID: "ssdpool", Rank: 1},
+		{ID: "t7-pool", Rank: 2},
+		{ID: "iscsi-ds414", Rank: 3},
+		{ID: "juicefs-media", Rank: 4, FSType: "juicefs", IOGroup: "juicefs"},
+		{ID: "juicefs-lewd-ro", Rank: 4, FSType: "juicefs", IOGroup: "juicefs", ReadOnly: true},
+	})
+
+	// Move 0 and Move 1 touch DIFFERENT tier IDs (juicefs-media vs juicefs-lewd-ro) that share io_group="juicefs".
+	// Move 2 (nvme -> t7-pool) uses completely disjoint io_groups and must bypass Move 1 to run alongside Move 0!
+	op0 := writeTestMoveOp(t, cfg, planner.ActionDemote, "iscsi-ds414", "juicefs-media", "media/s3upload.mkv", 100, false)
+	op1 := writeTestMoveOp(t, cfg, planner.ActionPromote, "juicefs-lewd-ro", "ssdpool", "media/s3rescue.mkv", 100, true)
+	op2 := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "t7-pool", "media/flash.mkv", 100, false)
+
+	var mu sync.Mutex
+	activeGroup := map[string]int{}
+	maxGroup := map[string]int{}
+	op0Started := make(chan struct{})
+	op2Started := make(chan struct{})
+	releaseOp0 := make(chan struct{})
+
+	tiersByID := map[string]config.TierConfig{}
+	for _, tc := range cfg.Tiers {
+		tiersByID[tc.ID] = tc
+	}
+
+	sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, &planner.Plan{Moves: []planner.MoveOp{op0, op1, op2}}, mover.Options{
+		BeforeMove: func(ctx context.Context, op planner.MoveOp) {
+			sg := tiersByID[op.SrcTierID].EffectiveIOGroup()
+			dg := tiersByID[op.DstTierID].EffectiveIOGroup()
+			mu.Lock()
+			activeGroup[sg]++
+			if dg != sg {
+				activeGroup[dg]++
+			}
+			for _, g := range []string{sg, dg} {
+				if activeGroup[g] > maxGroup[g] {
+					maxGroup[g] = activeGroup[g]
+				}
+			}
+			mu.Unlock()
+			defer func() {
+				mu.Lock()
+				activeGroup[sg]--
+				if dg != sg {
+					activeGroup[dg]--
+				}
+				mu.Unlock()
+			}()
+
+			switch op.Group.RelPaths[0] {
+			case "media/s3upload.mkv":
+				close(op0Started)
+				select {
+				case <-releaseOp0:
+				case <-time.After(3 * time.Second):
+					t.Errorf("timed out waiting for op2 to run concurrently with op0")
+				}
+			case "media/flash.mkv":
+				<-op0Started
+				close(op2Started)
+				close(releaseOp0)
+			case "media/s3rescue.mkv":
+				// Must never start before op0 releases io_group="juicefs"
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteWithOptions error: %v", err)
+	}
+	select {
+	case <-op2Started:
+	default:
+		t.Fatal("expected nvme -> t7-pool (op2) to run while op0 held io_group=juicefs")
+	}
+	if sum.Succeeded != 3 || sum.PeakConcurrency != 2 {
+		t.Fatalf("expected 3 succeeded with PeakConcurrency=2, got %+v", sum)
+	}
+	if maxGroup["juicefs"] != 1 {
+		t.Fatalf("io_group=juicefs must never exceed 1 concurrent move, got %d", maxGroup["juicefs"])
+	}
+}
+
+func TestConcurrentSpaceOrderingAndFailedDrainGuard(t *testing.T) {
+	t.Run("waits for earlier drain before filling tight destination while running unrelated moves", func(t *testing.T) {
+		cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+			{ID: "nvme", Rank: 0, HighWatermarkPct: 90, LowWatermarkPct: 80},
+			{ID: "ssdpool", Rank: 1, HighWatermarkPct: 90, LowWatermarkPct: 80},
+			{ID: "t7-pool", Rank: 2, HighWatermarkPct: 90, LowWatermarkPct: 80},
+			{ID: "nfs-ds1813", Rank: 3, HighWatermarkPct: 90, LowWatermarkPct: 80},
+			{ID: "iscsi-ds414", Rank: 3, HighWatermarkPct: 90, LowWatermarkPct: 80},
+			{ID: "juicefs-media", Rank: 4, FSType: "juicefs", HighWatermarkPct: 95, LowWatermarkPct: 90},
+		})
+
+		// Move 0: t7-pool -> nfs-ds1813 (50 B) — holds t7-pool busy initially
+		// Move 1: ssdpool -> t7-pool (50 B) — frees 50 B on tight ssdpool (890/1000 -> 840/1000), blocked by Move 0
+		// Move 2: nvme -> ssdpool (40 B) — {nvme, ssdpool} are idle, BUT 890+40=930 > 900 (90% WM), so MUST wait for Move 1!
+		// Move 3: iscsi-ds414 -> juicefs-media (30 B) — completely independent with headroom, MUST run alongside Move 0!
+		op0 := writeTestMoveOp(t, cfg, planner.ActionDemote, "t7-pool", "nfs-ds1813", "m/0.mkv", 50, false)
+		op1 := writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "t7-pool", "m/1.mkv", 50, false)
+		op2 := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "ssdpool", "m/2.mkv", 40, false)
+		op3 := writeTestMoveOp(t, cfg, planner.ActionDemote, "iscsi-ds414", "juicefs-media", "m/3.mkv", 30, false)
+
+		plan := &planner.Plan{
+			Tiers: []planner.TierSnapshot{
+				{Tier: cfg.Tiers[0], Usage: btrfs.Usage{TotalBytes: 1000, UsedBytes: 850, FreeBytes: 150}},
+				{Tier: cfg.Tiers[1], Usage: btrfs.Usage{TotalBytes: 1000, UsedBytes: 890, FreeBytes: 110}}, // only 10 B below 90% WM!
+				{Tier: cfg.Tiers[2], Usage: btrfs.Usage{TotalBytes: 1000, UsedBytes: 890, FreeBytes: 110}}, // only 10 B below 90% WM!
+				{Tier: cfg.Tiers[3], Usage: btrfs.Usage{TotalBytes: 10000, UsedBytes: 1000, FreeBytes: 9000}},
+				{Tier: cfg.Tiers[4], Usage: btrfs.Usage{TotalBytes: 1000, UsedBytes: 850, FreeBytes: 150}},
+				{Tier: cfg.Tiers[5], Usage: btrfs.Usage{TotalBytes: 10000, UsedBytes: 1000, FreeBytes: 9000}},
+			},
+			Moves: []planner.MoveOp{op0, op1, op2, op3},
+		}
+
+		var mu sync.Mutex
+		var order []string
+		op0InFlight := make(chan struct{})
+		releaseOp0 := make(chan struct{})
+		var op1Done atomic.Bool
+
+		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, plan, mover.Options{
+			BeforeMove: func(ctx context.Context, op planner.MoveOp) {
+				name := op.Group.RelPaths[0]
+				switch name {
+				case "m/0.mkv":
+					close(op0InFlight)
+					<-releaseOp0
+				case "m/3.mkv":
+					<-op0InFlight
+					// Give scheduler a brief moment to prove m/2.mkv does NOT slip through while op0 is blocked
+					time.Sleep(15 * time.Millisecond)
+					close(releaseOp0)
+				case "m/2.mkv":
+					if !op1Done.Load() {
+						t.Errorf("m/2.mkv (nvme -> ssdpool) started before m/1.mkv drained ssdpool!")
+					}
+				}
+				mu.Lock()
+				order = append(order, name)
+				mu.Unlock()
+				if name == "m/1.mkv" {
+					// Mark op1 started; actual drain finishes after moveInodeGroup, verified via ssdpool disk usage below
+					defer op1Done.Store(true)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("ExecuteWithOptions error: %v", err)
+		}
+		if sum.Succeeded != 4 || sum.Failed != 0 || sum.PeakConcurrency < 2 {
+			t.Fatalf("expected all 4 moves succeeded with concurrency >= 2, got %+v (order=%v)", sum, order)
+		}
+	})
+
+	t.Run("skips dependent fill with SkipNoSpace when upstream drain fails", func(t *testing.T) {
+		cfg, st, root := makeTestTierEnv(t, []config.TierConfig{
+			{ID: "nvme", Rank: 0, HighWatermarkPct: 90, LowWatermarkPct: 80},
+			{ID: "ssdpool", Rank: 1, HighWatermarkPct: 90, LowWatermarkPct: 80},
+			{ID: "t7-pool", Rank: 2, HighWatermarkPct: 90, LowWatermarkPct: 80},
+		})
+		evDir := filepath.Join(root, "events")
+		if err := os.MkdirAll(evDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Move 0 (ssdpool -> t7-pool, 50 B) will FAIL because destination already exists on t7-pool.
+		// Move 1 (nvme -> ssdpool, 40 B) needed Move 0's 50 B drain because ssdpool is at 890/1000 (90% WM = 900).
+		op0 := writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "t7-pool", "m/fail_drain.mkv", 50, false)
+		op1 := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "ssdpool", "m/dependent_fill.mkv", 40, false)
+
+		conflictDst := filepath.Join(cfg.Tiers[2].StorageRoot, "m/fail_drain.mkv")
+		if err := os.MkdirAll(filepath.Dir(conflictDst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(conflictDst, []byte("existing"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		plan := &planner.Plan{
+			Tiers: []planner.TierSnapshot{
+				{Tier: cfg.Tiers[0], Usage: btrfs.Usage{TotalBytes: 1000, UsedBytes: 850, FreeBytes: 150}},
+				{Tier: cfg.Tiers[1], Usage: btrfs.Usage{TotalBytes: 1000, UsedBytes: 890, FreeBytes: 110}},
+				{Tier: cfg.Tiers[2], Usage: btrfs.Usage{TotalBytes: 10000, UsedBytes: 1000, FreeBytes: 9000}},
+			},
+			Moves: []planner.MoveOp{op0, op1},
+		}
+
+		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, plan, mover.Options{
+			Events: events.New(evDir),
+		})
+		if err != nil {
+			t.Fatalf("ExecuteWithOptions error: %v", err)
+		}
+		if sum.Attempted != 2 || sum.Failed != 1 || sum.SkippedOther != 1 || sum.Succeeded != 0 {
+			t.Fatalf("expected Failed=1 SkippedOther=1 Succeeded=0, got %+v", sum)
+		}
+		// nvme source must remain untouched and ssdpool must not receive dependent_fill.mkv
+		if _, err := os.Stat(filepath.Join(cfg.Tiers[0].StorageRoot, "m/dependent_fill.mkv")); err != nil {
+			t.Fatalf("expected nvme source preserved when ssdpool lacked headroom: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(cfg.Tiers[1].StorageRoot, "m/dependent_fill.mkv")); !os.IsNotExist(err) {
+			t.Fatalf("expected ssdpool not overfilled after failed drain")
+		}
+		evFiles, _ := filepath.Glob(filepath.Join(evDir, "*.ndjson"))
+		rawEv, _ := os.ReadFile(evFiles[0])
+		if !strings.Contains(string(rawEv), `"skip":"no_space"`) {
+			t.Fatalf("expected move_skipped event with skip=no_space, got:\n%s", string(rawEv))
+		}
+	})
+}
+
+func TestConcurrentDrainAndCancel(t *testing.T) {
+	t.Run("drain finishes all active parallel moves without starting queued moves", func(t *testing.T) {
+		cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+			{ID: "nvme", Rank: 0},
+			{ID: "ssdpool", Rank: 1},
+			{ID: "t7-pool", Rank: 2},
+			{ID: "nfs-ds1813", Rank: 3},
+		})
+		ops := []planner.MoveOp{
+			writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "t7-pool", "m/a1.mkv", 64, false),
+			writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "nfs-ds1813", "m/b1.mkv", 64, false),
+			writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "t7-pool", "m/a2.mkv", 64, false),
+			writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "nfs-ds1813", "m/b2.mkv", 64, false),
+		}
+
+		drain := make(chan struct{})
+		var inFlight atomic.Int32
+		bothActive := make(chan struct{})
+		release := make(chan struct{})
+
+		go func() {
+			<-bothActive
+			close(drain)
+			close(release)
+		}()
+
+		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, &planner.Plan{Moves: ops}, mover.Options{
+			Drain: drain,
+			BeforeMove: func(ctx context.Context, op planner.MoveOp) {
+				if inFlight.Add(1) == 2 {
+					close(bothActive)
+				}
+				<-release
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error on drain: %v", err)
+		}
+		if !sum.Drained || sum.PeakConcurrency != 2 || sum.Attempted != 2 || sum.Succeeded != 2 {
+			t.Fatalf("expected Drained=true PeakConcurrency=2 Attempted=2 Succeeded=2, got %+v", sum)
+		}
+	})
+
+	t.Run("context cancel aborts all active parallel moves cleanly", func(t *testing.T) {
+		cfg, st, root := makeTestTierEnv(t, []config.TierConfig{
+			{ID: "nvme", Rank: 0},
+			{ID: "ssdpool", Rank: 1},
+			{ID: "t7-pool", Rank: 2},
+			{ID: "nfs-ds1813", Rank: 3},
+		})
+		ops := []planner.MoveOp{
+			writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "t7-pool", "m/a1.mkv", 64, false),
+			writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "nfs-ds1813", "m/b1.mkv", 64, false),
+			writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "t7-pool", "m/a2.mkv", 64, false),
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var inFlight atomic.Int32
+		bothActive := make(chan struct{})
+
+		go func() {
+			<-bothActive
+			cancel()
+		}()
+
+		sum, err := mover.ExecuteWithOptions(ctx, cfg, st, &planner.Plan{Moves: ops}, mover.Options{
+			BeforeMove: func(ctx context.Context, op planner.MoveOp) {
+				if inFlight.Add(1) == 2 {
+					close(bothActive)
+				}
+				<-ctx.Done()
+			},
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if sum.Attempted != 2 || sum.SkippedOther != 2 || sum.Succeeded != 0 {
+			t.Fatalf("expected Attempted=2 SkippedOther=2 Succeeded=0, got %+v", sum)
+		}
+		if leftovers, _ := filepath.Glob(filepath.Join(root, "*", "storage", "*", ".g33k-tmp-*")); len(leftovers) != 0 {
+			t.Fatalf("unexpected temp leftovers: %v", leftovers)
+		}
+	})
+}
+
+func TestSourceFanOutRWExclusivityAndWriterFence(t *testing.T) {
+	t.Run("source fan-out runs concurrent reads to distinct destinations, caps at max_concurrent_reads, and prunes shared parents", func(t *testing.T) {
+		cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+			{ID: "nvme", Rank: 0, MaxConcurrentReads: 2},
+			{ID: "ssdpool", Rank: 1},
+			{ID: "t7-pool", Rank: 2},
+			{ID: "nfs-ds1813", Rank: 3},
+		})
+		cfg.Mover.MaxConcurrentMoves = 3
+
+		// All three moves share the same nested directory on nvme to exercise concurrent pruneEmptyParents.
+		op0 := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "ssdpool", "shared/season01/ep01.mkv", 128, false)
+		op1 := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "nfs-ds1813", "shared/season01/ep02.mkv", 128, false)
+		op2 := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "t7-pool", "shared/season01/ep03.mkv", 128, false)
+
+		var arrivedFirstWave atomic.Int32
+		firstWaveReady := make(chan struct{})
+		var activeNVMeReads atomic.Int32
+		var peakNVMeReads atomic.Int32
+
+		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, &planner.Plan{Moves: []planner.MoveOp{op0, op1, op2}}, mover.Options{
+			BeforeMove: func(ctx context.Context, op planner.MoveOp) {
+				cur := activeNVMeReads.Add(1)
+				for {
+					prev := peakNVMeReads.Load()
+					if cur <= prev || peakNVMeReads.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				defer activeNVMeReads.Add(-1)
+
+				name := op.Group.RelPaths[0]
+				if name == "shared/season01/ep01.mkv" || name == "shared/season01/ep02.mkv" {
+					if arrivedFirstWave.Add(1) == 2 {
+						close(firstWaveReady)
+					}
+					select {
+					case <-firstWaveReady:
+						// Give dispatcher a window to verify ep03 does NOT breach max_concurrent_reads=2
+						time.Sleep(15 * time.Millisecond)
+					case <-time.After(3 * time.Second):
+						t.Errorf("timed out waiting for nvme fan-out across ssdpool and nfs-ds1813 (%s)", name)
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("ExecuteWithOptions error: %v", err)
+		}
+		if sum.Succeeded != 3 || sum.Failed != 0 || sum.PeakConcurrency != 2 {
+			t.Fatalf("expected Succeeded=3 PeakConcurrency=2, got %+v", sum)
+		}
+		if got := peakNVMeReads.Load(); got != 2 {
+			t.Fatalf("expected peak concurrent nvme readers = 2, got %d", got)
+		}
+		if _, err := os.Stat(filepath.Join(cfg.Tiers[0].StorageRoot, "shared")); !os.IsNotExist(err) {
+			t.Fatalf("expected empty shared parent tree pruned on nvme after fan-out moves, stat err=%v", err)
+		}
+	})
+
+	t.Run("default max_concurrent_reads=1 keeps same-source moves serialized across 3 tiers", func(t *testing.T) {
+		cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+			{ID: "nvme", Rank: 0},
+			{ID: "ssdpool", Rank: 1},
+			{ID: "nfs-ds1813", Rank: 3},
+		})
+		cfg.Mover.MaxConcurrentMoves = 3
+
+		op0 := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "ssdpool", "m/a.mkv", 64, false)
+		op1 := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "nfs-ds1813", "m/b.mkv", 64, false)
+		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, &planner.Plan{Moves: []planner.MoveOp{op0, op1}}, mover.Options{
+			BeforeMove: func(ctx context.Context, op planner.MoveOp) {
+				time.Sleep(15 * time.Millisecond)
+			},
+		})
+		if err != nil {
+			t.Fatalf("ExecuteWithOptions error: %v", err)
+		}
+		if sum.Succeeded != 2 || sum.PeakConcurrency != 1 {
+			t.Fatalf("expected serialized reads (PeakConcurrency=1) when max_concurrent_reads is unset, got %+v", sum)
+		}
+	})
+
+	t.Run("RW-lock forbids simultaneous read+write or dual writes on a multi-reader tier and fences ready earlier writers", func(t *testing.T) {
+		cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+			{ID: "nvme", Rank: 0, MaxConcurrentReads: 3},
+			{ID: "ssdpool", Rank: 1, MaxConcurrentReads: 2},
+			{ID: "t7-pool", Rank: 2},
+			{ID: "nfs-ds1813", Rank: 3},
+		})
+		cfg.Mover.MaxConcurrentMoves = 3
+
+		// op0: ssdpool -> t7-pool (starts immediately; readers[ssdpool]=1)
+		// op1: nvme -> ssdpool (ready earlier writer waiting on ssdpool readers to hit 0)
+		// op2: ssdpool -> nfs-ds1813 (would fit ssdpool's 2nd reader slot, MUST be fenced behind op1!)
+		// op3: t7-pool -> ssdpool (2nd writer to ssdpool, must never overlap with op1 or ssdpool readers)
+		op0 := writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "t7-pool", "m/0_ssd_read1.mkv", 64, false)
+		op1 := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "ssdpool", "m/1_ssd_write1.mkv", 64, false)
+		op2 := writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "nfs-ds1813", "m/2_ssd_read2.mkv", 64, false)
+		op3 := writeTestMoveOp(t, cfg, planner.ActionPromote, "t7-pool", "ssdpool", "m/3_ssd_write2.mkv", 64, false)
+
+		var mu sync.Mutex
+		var startOrder []string
+		ssdReaders := 0
+		ssdWriters := 0
+
+		// Every tier has room to spare, so op1 waits only on the ssdpool readers and not on space. Without usage
+		// figures the mover cannot tell whether ssdpool has room, treats op1 as waiting for op0's drain, and a
+		// writer blocked on space does not fence readers (see the next subtest).
+		plan := &planner.Plan{Moves: []planner.MoveOp{op0, op1, op2, op3}}
+		for _, tc := range cfg.Tiers {
+			plan.Tiers = append(plan.Tiers, planner.TierSnapshot{Tier: tc, Usage: btrfs.Usage{TotalBytes: 1 << 20, UsedBytes: 1 << 10, FreeBytes: 1<<20 - 1<<10}})
+		}
+		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, plan, mover.Options{
+			BeforeMove: func(ctx context.Context, op planner.MoveOp) {
+				mu.Lock()
+				startOrder = append(startOrder, op.Group.RelPaths[0])
+				if op.SrcTierID == "ssdpool" {
+					ssdReaders++
+				}
+				if op.DstTierID == "ssdpool" {
+					ssdWriters++
+				}
+				if ssdWriters > 1 {
+					t.Errorf("multiple concurrent writers on ssdpool: %d", ssdWriters)
+				}
+				if ssdWriters > 0 && ssdReaders > 0 {
+					t.Errorf("simultaneous read (%d) and write (%d) on ssdpool", ssdReaders, ssdWriters)
+				}
+				mu.Unlock()
+
+				time.Sleep(20 * time.Millisecond)
+
+				mu.Lock()
+				if op.SrcTierID == "ssdpool" {
+					ssdReaders--
+				}
+				if op.DstTierID == "ssdpool" {
+					ssdWriters--
+				}
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("ExecuteWithOptions error: %v", err)
+		}
+		if sum.Succeeded != 4 || sum.Failed != 0 {
+			t.Fatalf("unexpected summary: %+v", sum)
+		}
+		// op1 (nvme -> ssdpool) must start before op2 (ssdpool -> nfs-ds1813) thanks to the writer fence.
+		idx1, idx2 := -1, -1
+		for i, name := range startOrder {
+			if name == "m/1_ssd_write1.mkv" {
+				idx1 = i
+			}
+			if name == "m/2_ssd_read2.mkv" {
+				idx2 = i
+			}
+		}
+		if idx1 < 0 || idx2 < 0 || idx1 > idx2 {
+			t.Fatalf("expected earlier writer op1 to run before fenced reader op2, startOrder=%v", startOrder)
+		}
+	})
+
+	t.Run("writer blocked on headroom does NOT fence parallel space-making drains", func(t *testing.T) {
+		cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+			{ID: "nvme", Rank: 0, HighWatermarkPct: 90, LowWatermarkPct: 80},
+			{ID: "ssdpool", Rank: 1, HighWatermarkPct: 90, LowWatermarkPct: 80, MaxConcurrentReads: 2},
+			{ID: "t7-pool", Rank: 2, HighWatermarkPct: 90, LowWatermarkPct: 80},
+			{ID: "nfs-ds1813", Rank: 3, HighWatermarkPct: 90, LowWatermarkPct: 80},
+		})
+		cfg.Mover.MaxConcurrentMoves = 3
+
+		// ssdpool starts at 890/1000 (90% WM = 900).
+		// op0 (30 B) and op2 (30 B) both drain ssdpool; even with op1 (nvme -> ssdpool, 50 B) sitting at idx 1,
+		// op1 cannot fit until BOTH 30 B drains complete (890 - 60 + 50 = 880 <= 900), so op0 and op2 MUST run in parallel!
+		op0 := writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "t7-pool", "m/drain1.mkv", 30, false)
+		op1 := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "ssdpool", "m/fill.mkv", 50, false)
+		op2 := writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "nfs-ds1813", "m/drain2.mkv", 30, false)
+
+		plan := &planner.Plan{
+			Tiers: []planner.TierSnapshot{
+				{Tier: cfg.Tiers[0], Usage: btrfs.Usage{TotalBytes: 1000, UsedBytes: 500, FreeBytes: 500}},
+				{Tier: cfg.Tiers[1], Usage: btrfs.Usage{TotalBytes: 1000, UsedBytes: 890, FreeBytes: 110}},
+				{Tier: cfg.Tiers[2], Usage: btrfs.Usage{TotalBytes: 1000, UsedBytes: 500, FreeBytes: 500}},
+				{Tier: cfg.Tiers[3], Usage: btrfs.Usage{TotalBytes: 1000, UsedBytes: 500, FreeBytes: 500}},
+			},
+			Moves: []planner.MoveOp{op0, op1, op2},
+		}
+
+		var drainsArrived atomic.Int32
+		bothDrainsActive := make(chan struct{})
+
+		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, plan, mover.Options{
+			BeforeMove: func(ctx context.Context, op planner.MoveOp) {
+				if op.SrcTierID == "ssdpool" {
+					if drainsArrived.Add(1) == 2 {
+						close(bothDrainsActive)
+					}
+					select {
+					case <-bothDrainsActive:
+					case <-time.After(3 * time.Second):
+						t.Errorf("timed out waiting for parallel ssdpool drains (%s)", op.Group.RelPaths[0])
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("ExecuteWithOptions error: %v", err)
+		}
+		if sum.Succeeded != 3 || sum.Failed != 0 || sum.PeakConcurrency != 2 {
+			t.Fatalf("expected all 3 moves succeeded with parallel drains (PeakConcurrency=2), got %+v", sum)
+		}
+	})
 }

@@ -409,3 +409,13 @@ func TestEventsCommands(t *testing.T) {
 		t.Fatal(err, out)
 	}
 }
+
+func TestRunConcurrencyFlag(t *testing.T) {
+	e := newEnv(t, 2, 128)
+	if code, out := e.runWait("run", "--config", e.cfg, "--concurrency", "-1"); code != 1 || !strings.Contains(out, "max_concurrent_moves") {
+		t.Fatalf("expected flag error for --concurrency -1, got code=%d out=%s", code, out)
+	}
+	if code, out := e.runWait("run", "--config", e.cfg, "--concurrency", "2"); code != 0 || e.count("fast") != 2 {
+		t.Fatalf("expected clean run with --concurrency 2, got code=%d out=%s", code, out)
+	}
+}

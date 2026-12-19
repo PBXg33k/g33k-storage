@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -86,6 +87,12 @@ type TierConfig struct {
 	PrestageMappings  []PrestageMapping `yaml:"prestage_mappings,omitempty"`
 	// ProbeTimeout limits how long a network tier may take to answer a responsiveness probe (default 10s).
 	ProbeTimeout string `yaml:"probe_timeout,omitempty"`
+	// IOGroup names a shared physical I/O domain (NIC, USB hub, or cloud backend) for mover concurrency locking.
+	// Defaults to the tier's ID when omitted.
+	IOGroup string `yaml:"io_group,omitempty"`
+	// MaxConcurrentReads caps how many parallel moves may read from this tier's io_group simultaneously toward
+	// distinct destinations while no move is writing into it. 0 (default) or 1 allows at most 1 reader.
+	MaxConcurrentReads int `yaml:"max_concurrent_reads,omitempty"`
 
 	MinFreeBytesParsed uint64        `yaml:"-"`
 	MinFileSizeParsed  int64         `yaml:"-"`
@@ -107,6 +114,22 @@ func (t TierConfig) ProbeTimeoutParsed() time.Duration {
 		return t.probeTimeoutParsed
 	}
 	return DefaultProbeTimeout
+}
+
+// EffectiveIOGroup returns the concurrency lock key for this tier (IOGroup if set, otherwise ID).
+func (t TierConfig) EffectiveIOGroup() string {
+	if g := strings.TrimSpace(t.IOGroup); g != "" {
+		return g
+	}
+	return t.ID
+}
+
+// EffectiveMaxConcurrentReads returns the read fan-out limit for this tier (at least 1).
+func (t TierConfig) EffectiveMaxConcurrentReads() int {
+	if t.MaxConcurrentReads > 1 {
+		return t.MaxConcurrentReads
+	}
+	return 1
 }
 
 // AcceptsFileSize reports whether a file of this size meets the tier's min_file_size (a file exactly at the
@@ -169,6 +192,13 @@ type MoverConfig struct {
 	SkipExtensions      []string        `yaml:"skip_extensions"`
 	// MaxRecallFilesPerRun caps recall_small_files moves per run across all tiers.
 	MaxRecallFilesPerRun int `yaml:"max_recall_files_per_run,omitempty"`
+	// MaxConcurrentMoves caps how many moves may execute in parallel across io_groups.
+	// 0 (default) sizes concurrency automatically from configured io_groups and max_concurrent_reads; 1 forces sequential moves.
+	MaxConcurrentMoves int `yaml:"max_concurrent_moves,omitempty"`
+	// ProactiveDrain also demotes cold files from tiers between their low and high watermark, down to the low
+	// watermark, but only into tiers that stay at or below their own low watermark. It has the lowest priority
+	// in max_bytes_per_run.
+	ProactiveDrain bool `yaml:"proactive_drain,omitempty"`
 
 	MaxBytesPerRunParsed uint64 `yaml:"-"`
 }
@@ -355,6 +385,10 @@ func (c *Config) NormalizeAndValidate() error {
 			}
 			t.probeTimeoutParsed = d
 		}
+		t.IOGroup = strings.TrimSpace(t.IOGroup)
+		if t.MaxConcurrentReads < 0 {
+			return fmt.Errorf("tier %s invalid max_concurrent_reads %d (must be >= 0)", t.ID, t.MaxConcurrentReads)
+		}
 		if t.IsNetwork() {
 			if t.MinUnallocatedPct > 0 || t.BeesUnit != "" {
 				return fmt.Errorf("tier %s (fs_type=%s) cannot use min_unallocated_pct or bees_unit: Btrfs space and bees are managed on the server", t.ID, t.FSType)
@@ -463,10 +497,60 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.Mover.MaxRecallFilesPerRun == 0 {
 		c.Mover.MaxRecallFilesPerRun = 20000
 	}
+	if c.Mover.MaxConcurrentMoves < 0 {
+		return fmt.Errorf("invalid mover.max_concurrent_moves %d (must be >= 0)", c.Mover.MaxConcurrentMoves)
+	}
 	for i, ext := range c.Mover.SkipExtensions {
 		c.Mover.SkipExtensions[i] = strings.ToLower(ext)
 	}
 	return nil
+}
+
+// IOGroupMaxConcurrentReads returns the effective concurrent read limit for each io_group.
+// When multiple tiers share an io_group, the tightest (minimum) limit across those tiers wins so
+// grouping tiers never widens concurrency past a member tier's limit.
+func (c *Config) IOGroupMaxConcurrentReads() map[string]int {
+	limits := make(map[string]int, len(c.Tiers))
+	for _, t := range c.Tiers {
+		g := t.EffectiveIOGroup()
+		if g == "" {
+			continue
+		}
+		r := t.EffectiveMaxConcurrentReads()
+		if cur, ok := limits[g]; !ok || r < cur {
+			limits[g] = r
+		}
+	}
+	return limits
+}
+
+// EffectiveMaxConcurrentMoves returns the maximum number of parallel moves for a mover run.
+// When mover.max_concurrent_moves is 0 (unset), it computes the maximum moves the configured
+// io_groups can sustain simultaneously given exclusive destination writes and each group's read limit
+// (minimum 1; reduces to len(groups)/2 when all groups have max_concurrent_reads <= 1).
+func (c *Config) EffectiveMaxConcurrentMoves() int {
+	if c.Mover.MaxConcurrentMoves > 0 {
+		return c.Mover.MaxConcurrentMoves
+	}
+	limits := c.IOGroupMaxConcurrentReads()
+	gCount := len(limits)
+	if gCount < 2 {
+		return 1
+	}
+	reads := make([]int, 0, gCount)
+	for _, r := range limits {
+		reads = append(reads, r)
+	}
+	sort.Slice(reads, func(i, j int) bool { return reads[i] > reads[j] })
+	best := 1
+	sumReads := 0
+	for k := 1; k < gCount; k++ {
+		sumReads += reads[k-1]
+		if parallel := min(gCount-k, sumReads); parallel > best {
+			best = parallel
+		}
+	}
+	return best
 }
 
 // AllowedRankRange evaluates rules in order and returns [minRank, maxRank] for relPath + size.
@@ -696,6 +780,42 @@ func (c *Config) Warnings() []string {
 		warnGap(fmt.Sprintf("rule %q", r.Name), r.MinTierRank, r.MaxTierRank)
 	}
 	warnGap("default placement", 0, maxRank)
+
+	type groupReadRange struct {
+		minReads int
+		maxReads int
+	}
+	var groupOrder []string
+	groupRanges := make(map[string]groupReadRange, len(c.Tiers))
+	for _, t := range c.Tiers {
+		g := t.EffectiveIOGroup()
+		if g == "" {
+			continue
+		}
+		r := t.EffectiveMaxConcurrentReads()
+		cur, ok := groupRanges[g]
+		if !ok {
+			groupOrder = append(groupOrder, g)
+			groupRanges[g] = groupReadRange{minReads: r, maxReads: r}
+			continue
+		}
+		if r < cur.minReads {
+			cur.minReads = r
+		}
+		if r > cur.maxReads {
+			cur.maxReads = r
+		}
+		groupRanges[g] = cur
+	}
+	for _, g := range groupOrder {
+		gr := groupRanges[g]
+		if gr.minReads != gr.maxReads {
+			warns = append(warns, fmt.Sprintf(
+				"io_group %q has tiers with different max_concurrent_reads (%d vs %d): clamped to %d across the shared group",
+				g, gr.minReads, gr.maxReads, gr.minReads,
+			))
+		}
+	}
 	return warns
 }
 

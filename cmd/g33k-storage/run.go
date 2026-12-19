@@ -36,9 +36,17 @@ func runMover(args []string) int {
 	cfgPath := fs.String("config", defaultConfigPath, "Path to config.yaml")
 	dryRun := fs.Bool("dry-run", false, "Log moves without modifying filesystem")
 	maxBytes := fs.String("max-bytes", "", "Override mover.max_bytes_per_run (e.g. 200GiB)")
+	concurrency := fs.Int("concurrency", 0, "Override mover.max_concurrent_moves (0 = auto io_group concurrency, 1 = sequential)")
 	drainMarker := fs.String("drain-marker", "", "File to create when a drain (SIGUSR1) is requested, so a service can skip its post-run steps")
 	tfFlags := registerTargetFilterFlags(fs)
 	_ = fs.Parse(args)
+	var concurrencyOverride *int
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "concurrency" {
+			v := *concurrency
+			concurrencyOverride = &v
+		}
+	})
 
 	drain := make(chan struct{})
 	done := make(chan struct{})
@@ -59,7 +67,7 @@ func runMover(args []string) int {
 	}()
 
 	r := &moverRun{opts: mover.Options{DryRun: *dryRun, Drain: drain}, started: time.Now()}
-	code, err := r.moveOnce(ctx, *cfgPath, *maxBytes, tfFlags)
+	code, err := r.moveOnce(ctx, *cfgPath, *maxBytes, concurrencyOverride, tfFlags)
 	if err != nil {
 		log.Print(err)
 	}
@@ -74,14 +82,19 @@ type moverRun struct {
 	sum     *mover.Summary
 }
 
-func (r *moverRun) moveOnce(ctx context.Context, cfgPath, maxBytes string, tfFlags *targetFilterFlags) (int, error) {
+func (r *moverRun) moveOnce(ctx context.Context, cfgPath, maxBytes string, concurrencyOverride *int, tfFlags *targetFilterFlags) (int, error) {
 	opts := &r.opts
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return 1, fmt.Errorf("config error: %w", err)
 	}
-	if maxBytes != "" {
-		cfg.Mover.MaxBytesPerRun = maxBytes
+	if maxBytes != "" || concurrencyOverride != nil {
+		if maxBytes != "" {
+			cfg.Mover.MaxBytesPerRun = maxBytes
+		}
+		if concurrencyOverride != nil {
+			cfg.Mover.MaxConcurrentMoves = *concurrencyOverride
+		}
 		if err := cfg.NormalizeAndValidate(); err != nil {
 			return 1, fmt.Errorf("flag error: %w", err)
 		}
@@ -185,6 +198,7 @@ func (r *moverRun) end(code int, err error) {
 	if s := r.sum; s != nil {
 		ev.Attempted, ev.Succeeded, ev.Failed = s.Attempted, s.Succeeded, s.Failed
 		ev.SkippedOpen, ev.SkippedOther, ev.BytesMoved = s.SkippedOpen, s.SkippedOther, s.BytesMoved
+		ev.PeakConcurrency = s.PeakConcurrency
 		if s.Failed > 0 {
 			ev.Status = events.StatusPartial
 		}
@@ -212,6 +226,10 @@ func serviceInvocationID() string {
 }
 
 func summaryLine(sum *mover.Summary) string {
-	return fmt.Sprintf("attempted=%d succeeded=%d skipped_open=%d failed=%d moved=%s",
+	base := fmt.Sprintf("attempted=%d succeeded=%d skipped_open=%d failed=%d moved=%s",
 		sum.Attempted, sum.Succeeded, sum.SkippedOpen, sum.Failed, humanize.IBytes(sum.BytesMoved))
+	if sum.PeakConcurrency > 1 {
+		return fmt.Sprintf("%s peak_concurrency=%d", base, sum.PeakConcurrency)
+	}
+	return base
 }

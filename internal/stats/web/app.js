@@ -125,9 +125,23 @@ function showTiers(u) {
 }
 
 // ---- runs
+function activeItem(m) {
+  const path = m.paths[0] ?? '', cut = path.lastIndexOf('/') + 1, copying = Math.max(0, Date.now() - new Date(m.started));
+  return el('li', {},
+    el('div', { class: 'row' },
+      el('div', { class: 'path' }, el('div', { class: 'file' }, path.slice(cut)), cut > 0 && el('div', { class: 'dir' }, path.slice(0, cut))),
+      el('span', { class: 'size' }, bytes(m.size))),
+    el('div', { class: 'meta' },
+      badge('', ARROWS[m.direction], DIRS[m.direction]),
+      el('span', {}, `${m.src} → ${m.dst}`),
+      el('span', {}, `copying ${dur(copying)}`),
+      m.path_count > 1 && el('span', {}, `${num(m.path_count)} names`),
+      m.rescue && el('span', {}, 'rescue copy')));
+}
 function progress(r) {
-  const elapsed = Date.now() - new Date(r.started);
-  const out = [el('div', { class: 'row' }, stateBadge(RUN_STATES, 'running'), el('span', { class: 'sub' }, `since ${when(r.started)} (${dur(elapsed)})`))];
+  const elapsed = Date.now() - new Date(r.started), active = r.active_moves || [];
+  const head = [`since ${when(r.started)} (${dur(elapsed)})`, active.length > 1 && `${num(active.length)} parallel`].filter(Boolean).join(' · ');
+  const out = [el('div', { class: 'row' }, stateBadge(RUN_STATES, 'running'), el('span', { class: 'sub' }, head))];
   if (r.planned_moves === undefined) return [...out, el('p', { class: 'sub' }, 'Planning')];
   const total = r.planned_bytes, pct = total ? (r.bytes_moved / total) * 100 : 0, moving = elapsed - r.plan_ms;
   out.push(meter(`${pct.toFixed(0)}% of planned bytes moved`, pct),
@@ -143,6 +157,7 @@ function progress(r) {
   if (r.failed) bits.push(count(r.failed, 'failure'));
   if (r.skipped_open + r.skipped_other) bits.push(`${num(r.skipped_open + r.skipped_other)} skipped`);
   if (bits.length) out.push(el('p', { class: 'sub' }, bits.join(' · ')));
+  if (active.length) out.push(el('ul', { class: 'list', 'aria-label': 'Moves in progress' }, active.map(activeItem)));
   return out;
 }
 function runItem(r) {
@@ -152,6 +167,7 @@ function runItem(r) {
   if (r.skipped_open) facts.push(`${num(r.skipped_open)} skipped (open)`);
   if (r.skipped_other) facts.push(`${num(r.skipped_other)} skipped`);
   if (r.duration_ms !== undefined) facts.push(dur(r.duration_ms));
+  if (r.peak_concurrency > 1) facts.push(`up to ${num(r.peak_concurrency)} parallel`);
   if (r.trigger === 'manual') facts.push('started by hand');
   if (r.filter) facts.push(`filter: ${r.filter}`);
   // The service can fail after a run that did not, such as in a later step.
@@ -301,7 +317,7 @@ function pick(src, dst) {
 }
 
 // ---- events
-const SKIPS = { open: 'in use', tier_unavailable: 'tier unavailable', stopped: 'stopped' };
+const SKIPS = { open: 'in use', tier_unavailable: 'tier unavailable', stopped: 'stopped', no_space: 'not enough space' };
 function moveItem(m) {
   const path = m.paths[0] ?? '', cut = path.lastIndexOf('/') + 1;
   const result = m.outcome === 'failed' ? badge('critical', '×', 'Failed') : m.outcome === 'skipped' ? badge('warning', '!', `Skipped: ${SKIPS[m.skip] || m.skip}`) : badge('', ARROWS[m.direction], DIRS[m.direction]);

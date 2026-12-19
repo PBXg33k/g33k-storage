@@ -83,6 +83,7 @@ th { font-weight: 600; color: var(--ink2); } th:first-child, td:first-child { te
 #matrix .self { color: var(--muted); text-align: center; }
 
 .list { list-style: none; margin: 0; padding: 0 14px; } .list > li { padding: 10px 0; border-bottom: 1px solid var(--grid); } .list > li:last-child { border: 0; }
+#run .list { margin-top: 10px; padding: 0; border-top: 1px solid var(--grid); } #run .list > li { padding: 8px 0; } #run .list > li:last-child { padding-bottom: 0; }
 .list details { margin: 0; } .list summary { list-style: none; color: inherit; font-size: inherit; } .list summary::-webkit-details-marker { display: none; }
 .row > .size { white-space: nowrap; flex-shrink: 0; }
 .path { overflow-wrap: anywhere; unicode-bidi: plaintext; }
