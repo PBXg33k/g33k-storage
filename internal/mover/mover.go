@@ -53,7 +53,30 @@ type Options struct {
 	MaxConcurrent int
 	// BeforeMove, when non-nil, runs inside each worker right before copying op (used by tests to synchronize).
 	BeforeMove func(ctx context.Context, op planner.MoveOp)
+	// VerifyTier checks that a tier can be used before each move. nil means tiercheck.Verify.
+	VerifyTier func(config.TierConfig) error
+	// TierRetryAfter is how long moves to or from a tier that failed its check are skipped before one move may
+	// probe it again. 0 means DefaultTierRetryAfter.
+	TierRetryAfter time.Duration
 }
+
+// DefaultTierRetryAfter is how long the mover leaves a tier alone after it failed its check, for example an NFS
+// tier while the network is down. Moves that would use it are skipped (and planned again next run) instead of each
+// failing on its own probe.
+const DefaultTierRetryAfter = time.Minute
+
+// tierUnavailableError means a tier failed its check before a move touched it.
+type tierUnavailableError struct {
+	tierID string
+	role   string // "source" or "destination"
+	err    error
+}
+
+func (e *tierUnavailableError) Error() string {
+	return fmt.Sprintf("%s tier %s unavailable: %v", e.role, e.tierID, e.err)
+}
+
+func (e *tierUnavailableError) Unwrap() error { return e.err }
 
 var tmpSeq uint64
 
@@ -143,6 +166,33 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 	}
 	if maxWorkers > len(plan.Moves) {
 		maxWorkers = len(plan.Moves)
+	}
+
+	verifyTier := opts.VerifyTier
+	if verifyTier == nil {
+		verifyTier = tiercheck.Verify
+	}
+	tierRetryAfter := opts.TierRetryAfter
+	if tierRetryAfter <= 0 {
+		tierRetryAfter = DefaultTierRetryAfter
+	}
+	// tierDownUntil holds the tiers that failed their check in this run, and when one move may probe them again.
+	// tierDownSkips counts the moves skipped because of each.
+	tierDownUntil := make(map[string]time.Time)
+	tierDownSkips := make(map[string]int)
+	defer func() {
+		for id, n := range tierDownSkips {
+			log.Printf("[mover] skipped %d move(s) because tier %s was unavailable; they are planned again next run", n, id)
+		}
+	}()
+	// downTierOf returns the source or destination tier of op that is still in its retry wait, or "".
+	downTierOf := func(op planner.MoveOp, now time.Time) string {
+		for _, id := range []string{op.SrcTierID, op.DstTierID} {
+			if until, down := tierDownUntil[id]; down && now.Before(until) {
+				return id
+			}
+		}
+		return ""
 	}
 
 	ioGroupOf := func(tierID string) string {
@@ -387,7 +437,20 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 			sum.Failed++
 			recordUnfreedDrain(op)
 			ev.Emit(&events.MoveFailed{MoveInfo: info, DurationMS: res.durationMS, Error: res.err.Error()})
+			var tu *tierUnavailableError
+			if errors.As(res.err, &tu) {
+				if _, already := tierDownUntil[tu.tierID]; !already {
+					log.Printf("[mover] tier %s unavailable: skipping moves to and from it, checking again every %s", tu.tierID, tierRetryAfter)
+				}
+				tierDownUntil[tu.tierID] = time.Now().Add(tierRetryAfter)
+			}
 			return
+		}
+		for _, id := range []string{op.SrcTierID, op.DstTierID} {
+			if _, down := tierDownUntil[id]; down {
+				delete(tierDownUntil, id)
+				log.Printf("[mover] tier %s answers again: resuming moves to and from it", id)
+			}
 		}
 
 		if ts, ok := spaceByID[op.DstTierID]; ok {
@@ -563,6 +626,13 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 					ev.Emit(&events.MoveSkipped{MoveInfo: info, Skip: events.SkipTierUnavailable})
 					continue
 				}
+				if down := downTierOf(op, time.Now()); down != "" {
+					sum.SkippedOther++
+					tierDownSkips[down]++
+					recordUnfreedDrain(op)
+					ev.Emit(&events.MoveSkipped{MoveInfo: info, Skip: events.SkipTierUnavailable})
+					continue
+				}
 				if bestKind == candSkipNoSpace {
 					log.Printf("[mover] SKIP insufficient destination headroom (%s -> %s, %s): %s",
 						op.SrcTierID, op.DstTierID, humanize.IBytes(sz), op.Group.RelPaths[0])
@@ -603,6 +673,13 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 					continue
 				}
 
+				for _, id := range []string{op.SrcTierID, op.DstTierID} {
+					if _, down := tierDownUntil[id]; down {
+						// This move probes the tier again; the others wait for its result.
+						tierDownUntil[id] = time.Now().Add(tierRetryAfter)
+					}
+				}
+
 				srcGroup := ioGroupOf(op.SrcTierID)
 				dstGroup := ioGroupOf(op.DstTierID)
 				acquireGroups(srcGroup, dstGroup)
@@ -627,7 +704,7 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 					if ctx.Err() != nil {
 						err = ctx.Err()
 					} else {
-						digestHex, err = moveInodeGroup(ctx, cfg, srcTier, dstTier, op, buf)
+						digestHex, err = moveInodeGroup(ctx, cfg, srcTier, dstTier, op, buf, verifyTier)
 					}
 					doneCh <- moveResult{
 						idx:        idx,
@@ -698,13 +775,14 @@ func moveInodeGroup(
 	srcTier, dstTier config.TierConfig,
 	op planner.MoveOp,
 	buf []byte,
+	verifyTier func(config.TierConfig) error,
 ) (string, error) {
 	primaryRel := filepath.FromSlash(op.Group.RelPaths[0])
-	if err := tiercheck.Verify(srcTier); err != nil {
-		return "", fmt.Errorf("source tier %s unavailable: %w", srcTier.ID, err)
+	if err := verifyTier(srcTier); err != nil {
+		return "", &tierUnavailableError{tierID: srcTier.ID, role: "source", err: err}
 	}
-	if err := tiercheck.Verify(dstTier); err != nil {
-		return "", fmt.Errorf("destination tier %s unavailable: %w", dstTier.ID, err)
+	if err := verifyTier(dstTier); err != nil {
+		return "", &tierUnavailableError{tierID: dstTier.ID, role: "destination", err: err}
 	}
 	srcPrimary := filepath.Join(srcTier.StorageRoot, primaryRel)
 	dstPrimary := filepath.Join(dstTier.StorageRoot, primaryRel)
