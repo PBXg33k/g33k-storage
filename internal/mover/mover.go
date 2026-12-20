@@ -284,9 +284,13 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 	}
 	inFlight := make(map[int]inFlightMove, maxWorkers)
 
+	// groupLock is an io_group's reader/writer state. A move between two groups reads one and writes the other:
+	// a group takes up to max_concurrent_reads readers or up to max_concurrent_writes writers, never both. A
+	// move within one group holds it exclusively.
 	type groupLock struct {
-		readers int
-		writing bool
+		readers   int
+		writers   int
+		exclusive bool
 	}
 	groupMaxReads := cfg.IOGroupMaxConcurrentReads()
 	maxReadsOf := func(group string) int {
@@ -295,64 +299,94 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 		}
 		return 1
 	}
+	groupMaxWrites := cfg.IOGroupMaxConcurrentWrites()
+	maxWritesOf := func(group string) int {
+		if w := groupMaxWrites[group]; w > 1 {
+			return w
+		}
+		return 1
+	}
 	groupState := make(map[string]groupLock, len(cfg.Tiers))
 	canReadGroup := func(group string) bool {
 		st := groupState[group]
-		return !st.writing && st.readers < maxReadsOf(group)
+		return !st.exclusive && st.writers == 0 && st.readers < maxReadsOf(group)
 	}
 	canAcquireGroups := func(srcGroup, dstGroup string) bool {
 		stSrc := groupState[srcGroup]
 		if srcGroup == dstGroup {
-			return !stSrc.writing && stSrc.readers == 0
+			return !stSrc.exclusive && stSrc.writers == 0 && stSrc.readers == 0
 		}
-		if stSrc.writing || stSrc.readers >= maxReadsOf(srcGroup) {
+		if !canReadGroup(srcGroup) {
 			return false
 		}
 		stDst := groupState[dstGroup]
-		return !stDst.writing && stDst.readers == 0
+		return !stDst.exclusive && stDst.readers == 0 && stDst.writers < maxWritesOf(dstGroup)
+	}
+	storeGroup := func(group string, st groupLock) {
+		if !st.exclusive && st.readers == 0 && st.writers == 0 {
+			delete(groupState, group)
+		} else {
+			groupState[group] = st
+		}
 	}
 	acquireGroups := func(srcGroup, dstGroup string) {
 		if srcGroup == dstGroup {
 			st := groupState[srcGroup]
-			st.writing = true
-			groupState[srcGroup] = st
+			st.exclusive = true
+			storeGroup(srcGroup, st)
 			return
 		}
 		stSrc := groupState[srcGroup]
 		stSrc.readers++
-		groupState[srcGroup] = stSrc
+		storeGroup(srcGroup, stSrc)
 
 		stDst := groupState[dstGroup]
-		stDst.writing = true
-		groupState[dstGroup] = stDst
+		stDst.writers++
+		storeGroup(dstGroup, stDst)
 	}
 	releaseGroups := func(srcGroup, dstGroup string) {
 		if srcGroup == dstGroup {
 			st := groupState[srcGroup]
-			st.writing = false
-			if st.readers == 0 {
-				delete(groupState, srcGroup)
-			} else {
-				groupState[srcGroup] = st
-			}
+			st.exclusive = false
+			storeGroup(srcGroup, st)
 			return
 		}
 		stSrc := groupState[srcGroup]
 		if stSrc.readers > 0 {
 			stSrc.readers--
 		}
-		if !stSrc.writing && stSrc.readers == 0 {
-			delete(groupState, srcGroup)
-		} else {
-			groupState[srcGroup] = stSrc
-		}
+		storeGroup(srcGroup, stSrc)
 
 		stDst := groupState[dstGroup]
-		stDst.writing = false
-		if stDst.readers == 0 {
-			delete(groupState, dstGroup)
-		} else {
-			groupState[dstGroup] = stDst
+		if stDst.writers > 0 {
+			stDst.writers--
+		}
+		storeGroup(dstGroup, stDst)
+	}
+
+	// Parallel writers into one tier must never target the same path: the second rename would replace the
+	// first file, and the first move would then delete its source. A move whose destination path is already
+	// in flight waits; once that move finishes, it fails on the existing destination as it always has.
+	type dstPathKey struct {
+		tierID, rel string
+	}
+	inFlightDst := make(map[dstPathKey]int)
+	dstPathsBusy := func(op planner.MoveOp) bool {
+		for _, rel := range op.Group.RelPaths {
+			if inFlightDst[dstPathKey{op.DstTierID, rel}] > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	markDstPaths := func(op planner.MoveOp, delta int) {
+		for _, rel := range op.Group.RelPaths {
+			k := dstPathKey{op.DstTierID, rel}
+			if n := inFlightDst[k] + delta; n > 0 {
+				inFlightDst[k] = n
+			} else {
+				delete(inFlightDst, k)
+			}
 		}
 	}
 
@@ -411,6 +445,7 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 		activeWorkers--
 		delete(inFlight, res.idx)
 		releaseGroups(res.srcGroup, res.dstGroup)
+		markDstPaths(res.op, -1)
 		putBuf(res.buf)
 
 		op := res.op
@@ -568,7 +603,7 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 		op := plan.Moves[idx]
 		srcGroup := ioGroupOf(op.SrcTierID)
 		dstGroup := ioGroupOf(op.DstTierID)
-		if !canAcquireGroups(srcGroup, dstGroup) {
+		if !canAcquireGroups(srcGroup, dstGroup) || dstPathsBusy(op) {
 			return candBlocked
 		}
 		if srcGroup != dstGroup && hasReadyEarlierWriter(idx, srcGroup) {
@@ -683,6 +718,7 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 				srcGroup := ioGroupOf(op.SrcTierID)
 				dstGroup := ioGroupOf(op.DstTierID)
 				acquireGroups(srcGroup, dstGroup)
+				markDstPaths(op, +1)
 				if ts, ok := spaceByID[op.DstTierID]; ok {
 					ts.inFlightIn += sz
 				}
@@ -903,7 +939,15 @@ func moveInodeGroup(
 	// - Local/LAN block tiers: drop page cache and read back full BLAKE3 digest from disk.
 	// - JuiceFS S3 tiers: Sync()+Close() synchronously commits authenticated S3 blocks + metadata;
 	//   avoid re-downloading the entire file over WAN unless verify_blake3_remote is enabled.
-	if cfg.Mover.VerifyBlake3 && (!isRemoteJuiceFS || cfg.Mover.VerifyBlake3Remote) {
+	// - NFS tiers: Sync() returns only after the server committed the data (NFS COMMIT); the read-back is
+	//   skipped when verify_blake3_nfs is false, and the size is checked instead.
+	readBack := cfg.Mover.VerifyBlake3
+	if isRemoteJuiceFS {
+		readBack = readBack && cfg.Mover.VerifyBlake3Remote
+	} else if dstTier.IsNetwork() {
+		readBack = readBack && cfg.Mover.VerifyBlake3NFSEnabled()
+	}
+	if readBack {
 		dstDigest, err := hashFile(tmpPath, buf)
 		if err != nil {
 			return "", fmt.Errorf("verify destination hash: %w", err)
@@ -911,7 +955,7 @@ func moveInodeGroup(
 		if dstDigest != digestHex {
 			return "", fmt.Errorf("BLAKE3 mismatch after copy: src=%s dst=%s", digestHex, dstDigest)
 		}
-	} else if isRemoteJuiceFS {
+	} else if isRemoteJuiceFS || dstTier.IsNetwork() {
 		dstInfo, err := os.Lstat(tmpPath)
 		if err != nil {
 			return "", fmt.Errorf("stat committed temp %s: %w", tmpPath, err)

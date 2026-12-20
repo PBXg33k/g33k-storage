@@ -447,6 +447,56 @@ tiers:
 	}
 }
 
+func TestMaxConcurrentWrites(t *testing.T) {
+	if _, err := config.Parse([]byte("tiers:\n  - {id: hot, rank: 0, mount_point: /a, max_concurrent_writes: -1}\n")); err == nil ||
+		!strings.Contains(err.Error(), "max_concurrent_writes") {
+		t.Fatalf("expected error for negative max_concurrent_writes, got %v", err)
+	}
+
+	// One source reading 4-wide into an NFS tier taking 3 writers: auto sizing allows 3 moves, not the 1 that
+	// two exclusive groups would give.
+	cfg, err := config.Parse([]byte(`
+tiers:
+  - {id: ssdpool, rank: 1, mount_point: /mnt/ssd, fs_type: btrfs, max_concurrent_reads: 4}
+  - {id: nfs-ds1813, rank: 3, mount_point: /mnt/nfs, fs_type: nfs, mergerfs_mode: NC, max_concurrent_writes: 3}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Tiers[1].EffectiveMaxConcurrentWrites(); got != 3 {
+		t.Fatalf("EffectiveMaxConcurrentWrites = %d, want 3", got)
+	}
+	if got := cfg.Tiers[0].EffectiveMaxConcurrentWrites(); got != 1 {
+		t.Fatalf("default EffectiveMaxConcurrentWrites = %d, want 1", got)
+	}
+	if got := cfg.EffectiveMaxConcurrentMoves(); got != 3 {
+		t.Fatalf("auto EffectiveMaxConcurrentMoves = %d, want 3", got)
+	}
+	if !cfg.Mover.VerifyBlake3NFSEnabled() {
+		t.Fatal("verify_blake3_nfs must default to true")
+	}
+
+	off, err := config.Parse([]byte(`
+tiers:
+  - {id: jfs-a, rank: 4, mount_point: /mnt/jfs1, fs_type: juicefs, io_group: juicefs, max_concurrent_writes: 4}
+  - {id: jfs-b, rank: 4, mount_point: /mnt/jfs2, fs_type: juicefs, io_group: juicefs}
+mover:
+  verify_blake3_nfs: false
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off.Mover.VerifyBlake3NFSEnabled() {
+		t.Fatal("verify_blake3_nfs: false not honoured")
+	}
+	if got := off.IOGroupMaxConcurrentWrites()["juicefs"]; got != 1 {
+		t.Fatalf("clamped IOGroupMaxConcurrentWrites[juicefs] = %d, want 1", got)
+	}
+	if warns := strings.Join(off.Warnings(), "\n"); !strings.Contains(warns, "different max_concurrent_writes") {
+		t.Fatalf("expected max_concurrent_writes conflict warning, got %q", warns)
+	}
+}
+
 func TestPromoteCeiling(t *testing.T) {
 	parse := func(extra string) (*config.Config, error) {
 		return config.Parse([]byte("tiers:\n  - {id: hot, rank: 0, mount_point: /a, fs_type: btrfs, high_watermark_pct: 90, low_watermark_pct: 80" + extra + "}\n"))

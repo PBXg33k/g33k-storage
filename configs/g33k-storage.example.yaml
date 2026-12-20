@@ -58,7 +58,7 @@ tiers:
     # promote_ceiling_pct: 72.0 # Promotions/recalls into this tier stop here (default: low_watermark_pct)
     min_free_bytes: 150GiB
     min_unallocated_pct: 5.0
-    max_concurrent_reads: 3 # optional: allow flash source fan-out to distinct slower destinations (default 1; writes stay exclusive)
+    max_concurrent_reads: 3 # optional: allow flash source fan-out to distinct slower destinations (default 1)
 
   # Tier 1: Internal SATA SSD Btrfs pool for warm libraries & promoted series/movies (required at boot)
   - id: sata-ssd
@@ -75,6 +75,8 @@ tiers:
     min_free_bytes: 400GiB
     bees_unit: beesd@11111111-2222-3333-4444-555555555555.service
     min_unallocated_pct: 5.0
+    # max_concurrent_writes: 1 # optional: parallel moves writing into this tier (default 1 = exclusive). Raise it
+    #                          # (e.g. 4) for a destination limited by per-file latency, such as an NFS tier.
 
   # Tier 2: External USB 3.2 SSD Btrfs pool (optional at boot; attached live by g33k-mergerfs-sync)
   - id: usb-ssd
@@ -265,6 +267,8 @@ mover:
   proactive_drain: false # true = also demote aged cold files from tiers above their low watermark (into tiers that stay under theirs)
   verify_blake3: true
   verify_blake3_remote: false # Skip redundant full-file WAN S3 re-download after authenticated JuiceFS upload
+  # verify_blake3_nfs: true # Read every file back from an NFS tier to check its digest (default true); false relies
+  #                         # on fsync (NFS COMMIT) and a size check, halving the traffic to the NFS server
   pause_bees_during_move: true
   skip_extensions:
     - .part
