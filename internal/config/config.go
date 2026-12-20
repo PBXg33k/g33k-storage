@@ -97,6 +97,11 @@ type TierConfig struct {
 	// MaxConcurrentReads caps how many parallel moves may read from this tier's io_group simultaneously toward
 	// distinct destinations while no move is writing into it. 0 (default) or 1 allows at most 1 reader.
 	MaxConcurrentReads int `yaml:"max_concurrent_reads,omitempty"`
+	// MaxConcurrentWrites caps how many parallel moves may write into this tier's io_group at once (each from a
+	// different io_group). 0 (default) or 1 keeps destination writes exclusive. Raise it for a destination whose
+	// per-file latency (network round trips, fsync on the server) rather than bandwidth limits the mover, such
+	// as an NFS tier.
+	MaxConcurrentWrites int `yaml:"max_concurrent_writes,omitempty"`
 
 	MinFreeBytesParsed uint64        `yaml:"-"`
 	MinFileSizeParsed  int64         `yaml:"-"`
@@ -126,6 +131,14 @@ func (t TierConfig) EffectiveIOGroup() string {
 		return g
 	}
 	return t.ID
+}
+
+// EffectiveMaxConcurrentWrites returns the parallel write limit for this tier (at least 1).
+func (t TierConfig) EffectiveMaxConcurrentWrites() int {
+	if t.MaxConcurrentWrites > 1 {
+		return t.MaxConcurrentWrites
+	}
+	return 1
 }
 
 // EffectiveMaxConcurrentReads returns the read fan-out limit for this tier (at least 1).
@@ -194,6 +207,11 @@ type MoverConfig struct {
 	VerifyBlake3Remote  bool            `yaml:"verify_blake3_remote,omitempty"`
 	PauseBeesDuringMove bool            `yaml:"pause_bees_during_move"`
 	SkipExtensions      []string        `yaml:"skip_extensions"`
+	// VerifyBlake3NFS reads every file back from an NFS destination to check its BLAKE3 digest (default true).
+	// When false, the mover still hashes the source while copying and relies on fsync (NFS COMMIT) and a size
+	// check: the read-back mostly comes from the server's page cache, so it checks the transfer, not the disks,
+	// and doubles the traffic to the server.
+	VerifyBlake3NFS *bool `yaml:"verify_blake3_nfs,omitempty"`
 	// MaxRecallFilesPerRun caps recall_small_files moves per run across all tiers.
 	MaxRecallFilesPerRun int `yaml:"max_recall_files_per_run,omitempty"`
 	// MaxConcurrentMoves caps how many moves may execute in parallel across io_groups.
@@ -393,6 +411,9 @@ func (c *Config) NormalizeAndValidate() error {
 		if t.MaxConcurrentReads < 0 {
 			return fmt.Errorf("tier %s invalid max_concurrent_reads %d (must be >= 0)", t.ID, t.MaxConcurrentReads)
 		}
+		if t.MaxConcurrentWrites < 0 {
+			return fmt.Errorf("tier %s invalid max_concurrent_writes %d (must be >= 0)", t.ID, t.MaxConcurrentWrites)
+		}
 		if t.IsNetwork() {
 			if t.MinUnallocatedPct > 0 || t.BeesUnit != "" {
 				return fmt.Errorf("tier %s (fs_type=%s) cannot use min_unallocated_pct or bees_unit: Btrfs space and bees are managed on the server", t.ID, t.FSType)
@@ -522,13 +543,23 @@ func (c *Config) NormalizeAndValidate() error {
 // When multiple tiers share an io_group, the tightest (minimum) limit across those tiers wins so
 // grouping tiers never widens concurrency past a member tier's limit.
 func (c *Config) IOGroupMaxConcurrentReads() map[string]int {
+	return c.ioGroupLimits(TierConfig.EffectiveMaxConcurrentReads)
+}
+
+// IOGroupMaxConcurrentWrites returns the effective concurrent write limit for each io_group, the tightest
+// max_concurrent_writes across the group's tiers.
+func (c *Config) IOGroupMaxConcurrentWrites() map[string]int {
+	return c.ioGroupLimits(TierConfig.EffectiveMaxConcurrentWrites)
+}
+
+func (c *Config) ioGroupLimits(limitOf func(TierConfig) int) map[string]int {
 	limits := make(map[string]int, len(c.Tiers))
 	for _, t := range c.Tiers {
 		g := t.EffectiveIOGroup()
 		if g == "" {
 			continue
 		}
-		r := t.EffectiveMaxConcurrentReads()
+		r := limitOf(t)
 		if cur, ok := limits[g]; !ok || r < cur {
 			limits[g] = r
 		}
@@ -536,10 +567,16 @@ func (c *Config) IOGroupMaxConcurrentReads() map[string]int {
 	return limits
 }
 
+// VerifyBlake3NFSEnabled reports whether moves into an NFS tier read the file back to check its digest.
+func (m MoverConfig) VerifyBlake3NFSEnabled() bool {
+	return m.VerifyBlake3NFS == nil || *m.VerifyBlake3NFS
+}
+
 // EffectiveMaxConcurrentMoves returns the maximum number of parallel moves for a mover run.
 // When mover.max_concurrent_moves is 0 (unset), it computes the maximum moves the configured
 // io_groups can sustain simultaneously given exclusive destination writes and each group's read limit
-// (minimum 1; reduces to len(groups)/2 when all groups have max_concurrent_reads <= 1).
+// (minimum 1; reduces to len(groups)/2 when all groups have max_concurrent_reads <= 1), or that a single
+// source group can feed one destination group allowing max_concurrent_writes, whichever is more.
 func (c *Config) EffectiveMaxConcurrentMoves() int {
 	if c.Mover.MaxConcurrentMoves > 0 {
 		return c.Mover.MaxConcurrentMoves
@@ -560,6 +597,13 @@ func (c *Config) EffectiveMaxConcurrentMoves() int {
 		sumReads += reads[k-1]
 		if parallel := min(gCount-k, sumReads); parallel > best {
 			best = parallel
+		}
+	}
+	for dg, w := range c.IOGroupMaxConcurrentWrites() {
+		for sg, r := range limits {
+			if sg != dg {
+				best = max(best, min(r, w))
+			}
 		}
 	}
 	return best
@@ -793,41 +837,38 @@ func (c *Config) Warnings() []string {
 	}
 	warnGap("default placement", 0, maxRank)
 
-	type groupReadRange struct {
-		minReads int
-		maxReads int
-	}
-	var groupOrder []string
-	groupRanges := make(map[string]groupReadRange, len(c.Tiers))
-	for _, t := range c.Tiers {
-		g := t.EffectiveIOGroup()
-		if g == "" {
-			continue
+	// Tiers that share an io_group share its concurrency limits; the tightest one wins (IOGroupMaxConcurrent*).
+	warnGroupClamp := func(setting string, limitOf func(TierConfig) int) {
+		type limitRange struct{ lo, hi int }
+		var groupOrder []string
+		groupRanges := make(map[string]limitRange, len(c.Tiers))
+		for _, t := range c.Tiers {
+			g := t.EffectiveIOGroup()
+			if g == "" {
+				continue
+			}
+			r := limitOf(t)
+			cur, ok := groupRanges[g]
+			if !ok {
+				groupOrder = append(groupOrder, g)
+				groupRanges[g] = limitRange{lo: r, hi: r}
+				continue
+			}
+			cur.lo = min(cur.lo, r)
+			cur.hi = max(cur.hi, r)
+			groupRanges[g] = cur
 		}
-		r := t.EffectiveMaxConcurrentReads()
-		cur, ok := groupRanges[g]
-		if !ok {
-			groupOrder = append(groupOrder, g)
-			groupRanges[g] = groupReadRange{minReads: r, maxReads: r}
-			continue
-		}
-		if r < cur.minReads {
-			cur.minReads = r
-		}
-		if r > cur.maxReads {
-			cur.maxReads = r
-		}
-		groupRanges[g] = cur
-	}
-	for _, g := range groupOrder {
-		gr := groupRanges[g]
-		if gr.minReads != gr.maxReads {
-			warns = append(warns, fmt.Sprintf(
-				"io_group %q has tiers with different max_concurrent_reads (%d vs %d): clamped to %d across the shared group",
-				g, gr.minReads, gr.maxReads, gr.minReads,
-			))
+		for _, g := range groupOrder {
+			if gr := groupRanges[g]; gr.lo != gr.hi {
+				warns = append(warns, fmt.Sprintf(
+					"io_group %q has tiers with different %s (%d vs %d): clamped to %d across the shared group",
+					g, setting, gr.lo, gr.hi, gr.lo,
+				))
+			}
 		}
 	}
+	warnGroupClamp("max_concurrent_reads", TierConfig.EffectiveMaxConcurrentReads)
+	warnGroupClamp("max_concurrent_writes", TierConfig.EffectiveMaxConcurrentWrites)
 	return warns
 }
 

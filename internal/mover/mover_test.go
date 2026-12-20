@@ -19,7 +19,15 @@ import (
 	"github.com/PBXg33k/g33k-storage/internal/mover"
 	"github.com/PBXg33k/g33k-storage/internal/planner"
 	"github.com/PBXg33k/g33k-storage/internal/store"
+	"github.com/PBXg33k/g33k-storage/internal/tiercheck"
 )
+
+// TestMain lets this test binary serve as the tier probe child: the mover's stale-temp sweep probes network
+// tiers by running its own executable.
+func TestMain(m *testing.M) {
+	tiercheck.RunChildIfRequested()
+	os.Exit(m.Run())
+}
 
 func TestPlannerAndMoverHardlinksAndRules(t *testing.T) {
 	root := t.TempDir()
@@ -1961,4 +1969,138 @@ func TestUnavailableTierSkippedAfterFirstFailure(t *testing.T) {
 			t.Fatalf("want 1 failed, 5 moved after the tier came back; got %+v", sum)
 		}
 	})
+}
+
+func TestDestinationWriteFanOut(t *testing.T) {
+	cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+		{ID: "nvme", Rank: 0},
+		{ID: "ssdpool", Rank: 1, MaxConcurrentReads: 3},
+		{ID: "nfs-ds1813", Rank: 3, MaxConcurrentWrites: 3},
+	})
+	cfg.Mover.MaxConcurrentMoves = 4
+
+	var moves []planner.MoveOp
+	for i := 0; i < 3; i++ {
+		moves = append(moves, writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "nfs-ds1813", fmt.Sprintf("media/%d.jpg", i), 64, false))
+	}
+	// A fourth writer from another source exceeds max_concurrent_writes and must wait.
+	moves = append(moves, writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "nfs-ds1813", "media/late.jpg", 64, false))
+
+	var mu sync.Mutex
+	active, peak := 0, 0
+	var arrived atomic.Int32
+	allThree := make(chan struct{})
+	sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, &planner.Plan{Moves: moves}, mover.Options{
+		BeforeMove: func(ctx context.Context, op planner.MoveOp) {
+			mu.Lock()
+			active++
+			peak = max(peak, active)
+			mu.Unlock()
+			defer func() {
+				mu.Lock()
+				active--
+				mu.Unlock()
+			}()
+			if op.SrcTierID != "ssdpool" {
+				return
+			}
+			if arrived.Add(1) == 3 {
+				close(allThree)
+			}
+			select {
+			case <-allThree:
+			case <-time.After(3 * time.Second):
+				t.Errorf("timed out waiting for 3 parallel writes into nfs-ds1813")
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Succeeded != 4 || sum.Failed != 0 {
+		t.Fatalf("want 4 moved, got %+v", sum)
+	}
+	if peak != 3 || sum.PeakConcurrency != 3 {
+		t.Fatalf("want 3 writers at most (max_concurrent_writes), got peak=%d summary=%+v", peak, sum)
+	}
+}
+
+func TestParallelWritersNeverShareADestinationPath(t *testing.T) {
+	cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+		{ID: "nvme", Rank: 0},
+		{ID: "ssdpool", Rank: 1},
+		{ID: "nfs-ds1813", Rank: 3, MaxConcurrentWrites: 2},
+	})
+	cfg.Mover.MaxConcurrentMoves = 2
+
+	// The same relative path on two source tiers (a shadowed copy) moving into the same destination.
+	first := writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "nfs-ds1813", "media/dup.jpg", 100, false)
+	second := writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "nfs-ds1813", "media/dup.jpg", 50, false)
+
+	var firstRunning atomic.Bool
+	overlapped := false
+	sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, &planner.Plan{Moves: []planner.MoveOp{first, second}}, mover.Options{
+		BeforeMove: func(ctx context.Context, op planner.MoveOp) {
+			if op.SrcTierID == "ssdpool" {
+				firstRunning.Store(true)
+				time.Sleep(200 * time.Millisecond)
+				firstRunning.Store(false)
+				return
+			}
+			if firstRunning.Load() {
+				overlapped = true
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overlapped {
+		t.Fatal("second move to media/dup.jpg started while the first was in flight")
+	}
+	if sum.Succeeded != 1 || sum.Failed != 1 {
+		t.Fatalf("want the first move done and the second refused, got %+v", sum)
+	}
+	info, err := os.Stat(filepath.Join(cfg.Tiers[2].StorageRoot, "media/dup.jpg"))
+	if err != nil || info.Size() != 100 {
+		t.Fatalf("destination must hold the first move's 100 bytes, got info=%v err=%v", info, err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.Tiers[0].StorageRoot, "media/dup.jpg")); err != nil {
+		t.Fatalf("refused move must leave its source in place: %v", err)
+	}
+}
+
+func TestNFSDestinationReadBackSwitch(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("relies on a write-only temp file being unreadable, which root bypasses")
+	}
+	cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+		{ID: "ssdpool", Rank: 1},
+		{ID: "nfs-ds1813", Rank: 3, FSType: "nfs"},
+	})
+	opts := mover.Options{VerifyTier: func(config.TierConfig) error { return nil }}
+	// Mode 0200 makes any read-back open of the temp file fail, so success proves there was no read-back.
+	run := func(name string) *mover.Summary {
+		op := writeTestMoveOp(t, cfg, planner.ActionDemote, "ssdpool", "nfs-ds1813", "media/"+name, 64, false)
+		op.Group.Mode = 0o200
+		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, &planner.Plan{Moves: []planner.MoveOp{op}}, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sum
+	}
+
+	if sum := run("default.jpg"); sum.Failed != 1 {
+		t.Fatalf("verify_blake3_nfs defaults to a read-back, which must fail on a write-only file; got %+v", sum)
+	}
+
+	off := false
+	cfg.Mover.VerifyBlake3NFS = &off
+	if sum := run("skip.jpg"); sum.Succeeded != 1 || sum.Failed != 0 {
+		t.Fatalf("verify_blake3_nfs: false must skip the read-back; got %+v", sum)
+	}
+	_, hashes, _, err := st.Stats()
+	if err != nil || hashes != 1 {
+		t.Fatalf("the source digest must still be recorded, got hashes=%d err=%v", hashes, err)
+	}
 }
