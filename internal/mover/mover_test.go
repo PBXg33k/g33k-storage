@@ -1894,3 +1894,71 @@ func TestSourceFanOutRWExclusivityAndWriterFence(t *testing.T) {
 		}
 	})
 }
+
+// A tier that fails its check (an NFS tier while the network is down) costs one failed move, not one per file:
+// the rest of its moves are skipped until the retry wait ends, and moves between other tiers go on.
+func TestUnavailableTierSkippedAfterFirstFailure(t *testing.T) {
+	newEnv := func(t *testing.T) (*config.Config, *store.Store, *planner.Plan) {
+		cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+			{ID: "nvme", Rank: 0},
+			{ID: "ssdpool", Rank: 1},
+			{ID: "nfs-ds1813", Rank: 3},
+		})
+		var moves []planner.MoveOp
+		for i := 0; i < 5; i++ {
+			moves = append(moves, writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "nfs-ds1813", fmt.Sprintf("media/%d.mkv", i), 64, false))
+		}
+		moves = append(moves, writeTestMoveOp(t, cfg, planner.ActionDemote, "nvme", "ssdpool", "media/local.mkv", 64, false))
+		return cfg, st, &planner.Plan{Moves: moves}
+	}
+	errDenied := errors.New("statfs /mnt/ds1813-hdd: permission denied")
+
+	t.Run("skipped while down", func(t *testing.T) {
+		cfg, st, plan := newEnv(t)
+		var nfsChecks atomic.Int32
+		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, plan, mover.Options{
+			MaxConcurrent:  1,
+			TierRetryAfter: time.Hour,
+			VerifyTier: func(tc config.TierConfig) error {
+				if tc.ID == "nfs-ds1813" {
+					nfsChecks.Add(1)
+					return errDenied
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.Failed != 1 || sum.SkippedOther != 4 || sum.Succeeded != 1 {
+			t.Fatalf("want 1 failed, 4 skipped, 1 moved; got %+v", sum)
+		}
+		if n := nfsChecks.Load(); n != 1 {
+			t.Fatalf("down tier checked %d times, want 1", n)
+		}
+		if _, err := os.Stat(filepath.Join(cfg.Tiers[1].StorageRoot, "media/local.mkv")); err != nil {
+			t.Fatalf("move between healthy tiers must still run: %v", err)
+		}
+	})
+
+	t.Run("resumes once it answers", func(t *testing.T) {
+		cfg, st, plan := newEnv(t)
+		var nfsChecks atomic.Int32
+		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, plan, mover.Options{
+			MaxConcurrent:  1,
+			TierRetryAfter: time.Nanosecond,
+			VerifyTier: func(tc config.TierConfig) error {
+				if tc.ID == "nfs-ds1813" && nfsChecks.Add(1) == 1 {
+					return errDenied
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.Failed != 1 || sum.Succeeded != 5 || sum.SkippedOther != 0 {
+			t.Fatalf("want 1 failed, 5 moved after the tier came back; got %+v", sum)
+		}
+	})
+}
