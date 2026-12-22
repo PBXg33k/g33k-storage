@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PBXg33k/g33k-storage/internal/config"
 )
@@ -517,6 +518,40 @@ func TestPromoteCeiling(t *testing.T) {
 	} {
 		if _, err := parse(extra); (err == nil) != ok {
 			t.Errorf("%q: err=%v", extra, err)
+		}
+	}
+}
+
+func TestMaxRunDuration(t *testing.T) {
+	parse := func(mover string) (*config.Config, error) {
+		return config.Parse([]byte("tiers:\n  - {id: hot, rank: 0, mount_point: /a, fs_type: btrfs, high_watermark_pct: 90, low_watermark_pct: 80}\n" + mover))
+	}
+	for in, want := range map[string]time.Duration{
+		"":                                   0,
+		"mover: {max_run_duration: \"\"}\n":  0,
+		"mover: {max_run_duration: \"0\"}\n": 0,
+		"mover: {max_run_duration: 0s}\n":    0,
+		"mover: {max_run_duration: 4h}\n":    4 * time.Hour,
+		"mover: {max_run_duration: 90m}\n":   90 * time.Minute,
+		"mover: {max_run_duration: 2h30m}\n": 150 * time.Minute,
+		"mover: {max_run_duration: 30s}\n":   30 * time.Second,
+	} {
+		cfg, err := parse(in)
+		if err != nil {
+			t.Errorf("%q: %v", in, err)
+			continue
+		}
+		if got := cfg.Mover.MaxRunDurationParsed; got != want {
+			t.Errorf("%q: MaxRunDurationParsed = %s, want %s", in, got, want)
+		}
+	}
+	for _, in := range []string{
+		"mover: {max_run_duration: 4}\n",
+		"mover: {max_run_duration: -1h}\n",
+		"mover: {max_run_duration: soon}\n",
+	} {
+		if _, err := parse(in); err == nil {
+			t.Errorf("%q: expected an error", in)
 		}
 	}
 }

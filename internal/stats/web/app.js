@@ -71,7 +71,7 @@ const TIER_STATES = {
   UNMOUNTED: ['critical', '×', 'Not mounted'], MISSING: ['critical', '×', 'Missing'], TIMEOUT: ['critical', '×', 'No answer'],
 };
 const RUN_STATES = {
-  running: ['active', '▶', 'Running'], ok: ['good', '✓', 'Finished'], drained: ['good', '✓', 'Stopped gracefully'], partial: ['warning', '!', 'Finished with failures'],
+  running: ['active', '▶', 'Running'], ok: ['good', '✓', 'Finished'], drained: ['good', '✓', 'Stopped gracefully'], time_limit: ['good', '✓', 'Stopped at time limit'], partial: ['warning', '!', 'Finished with failures'],
   cancelled: ['warning', '!', 'Cancelled'], interrupted: ['critical', '×', 'Interrupted'], failed: ['critical', '×', 'Failed'], start_failed: ['critical', '×', 'Failed to start'],
 };
 const stateBadge = (map, s) => badge(...(map[s] || ['warning', '!', s]));

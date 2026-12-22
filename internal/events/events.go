@@ -142,6 +142,9 @@ const (
 	StatusFailed    = "failed"
 	StatusCancelled = "cancelled"
 	StatusDrained   = "drained"
+	// StatusTimeLimit: the run reached mover.max_run_duration with planned moves left. It finished the moves in
+	// progress and started no more; the backlog is left for the next run.
+	StatusTimeLimit = "time_limit"
 )
 
 type RunEnd struct {
@@ -158,6 +161,8 @@ type RunEnd struct {
 	BytesMoved      uint64 `json:"bytes_moved"`
 	PeakConcurrency int    `json:"peak_concurrency,omitempty"`
 	DurationMS      int64  `json:"duration_ms"`
+	// NotStarted counts the planned moves a drained or time-limited run left for the next run.
+	NotStarted int `json:"not_started,omitempty"`
 }
 
 // UnitResult is written by a service's ExecStopPost. It covers failures that happen before a run can

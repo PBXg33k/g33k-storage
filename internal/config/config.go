@@ -221,8 +221,13 @@ type MoverConfig struct {
 	// watermark, but only into tiers that stay at or below their own low watermark. It has the lowest priority
 	// in max_bytes_per_run.
 	ProactiveDrain bool `yaml:"proactive_drain,omitempty"`
+	// MaxRunDuration caps how long a run moves files, counted from the end of planning (e.g. "4h"). Once it is
+	// reached the run starts no more moves, finishes the ones in progress and ends with status time_limit, so the
+	// next run plans again with fresh usage, heat and deletions. Empty or "0" means no limit.
+	MaxRunDuration string `yaml:"max_run_duration,omitempty"`
 
-	MaxBytesPerRunParsed uint64 `yaml:"-"`
+	MaxBytesPerRunParsed uint64        `yaml:"-"`
+	MaxRunDurationParsed time.Duration `yaml:"-"`
 }
 
 func Load(path string) (*Config, error) {
@@ -532,6 +537,14 @@ func (c *Config) NormalizeAndValidate() error {
 	}
 	if c.Mover.MaxConcurrentMoves < 0 {
 		return fmt.Errorf("invalid mover.max_concurrent_moves %d (must be >= 0)", c.Mover.MaxConcurrentMoves)
+	}
+	c.Mover.MaxRunDurationParsed = 0
+	if v := strings.TrimSpace(c.Mover.MaxRunDuration); v != "" && v != "0" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			return fmt.Errorf("invalid mover.max_run_duration %q (a duration such as 4h or 90m; empty or 0 for no limit)", c.Mover.MaxRunDuration)
+		}
+		c.Mover.MaxRunDurationParsed = d
 	}
 	for i, ext := range c.Mover.SkipExtensions {
 		c.Mover.SkipExtensions[i] = strings.ToLower(ext)

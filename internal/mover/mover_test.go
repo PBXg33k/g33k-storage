@@ -918,7 +918,7 @@ func TestTargetFilterIsolatesBrokenJuiceFSAndAllowsNVMeDemotion(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{
+		plan, err := planner.BuildPlanWithOptions(context.Background(), cfg, st, planner.Options{
 			InspectMount: makeInspector(t, t0, t1, t2, t3, t4, t4),
 			Filter:       filter,
 		})
@@ -968,7 +968,7 @@ func TestTargetFilterIsolatesBrokenJuiceFSAndAllowsNVMeDemotion(t *testing.T) {
 			return btrfs.Usage{TotalBytes: 10000, UsedBytes: 2000, FreeBytes: 8000}, nil
 		}
 
-		plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{
+		plan, err := planner.BuildPlanWithOptions(context.Background(), cfg, st, planner.Options{
 			InspectMount: inspector,
 			Filter:       filter,
 		})
@@ -993,7 +993,7 @@ func TestTargetFilterIsolatesBrokenJuiceFSAndAllowsNVMeDemotion(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{
+		plan, err := planner.BuildPlanWithOptions(context.Background(), cfg, st, planner.Options{
 			InspectMount: makeInspector(t, t0, t1, t2, t3, t4, t2, t3, t4),
 			Filter:       filter,
 		})
@@ -1013,7 +1013,7 @@ func TestTargetFilterIsolatesBrokenJuiceFSAndAllowsNVMeDemotion(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{
+		plan, err := planner.BuildPlanWithOptions(context.Background(), cfg, st, planner.Options{
 			InspectMount: makeInspector(t, t0, t1, t2, t3, t4, t4),
 			Filter:       filter,
 		})
@@ -1032,7 +1032,7 @@ func TestTargetFilterIsolatesBrokenJuiceFSAndAllowsNVMeDemotion(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{
+		plan, err := planner.BuildPlanWithOptions(context.Background(), cfg, st, planner.Options{
 			InspectMount: makeInspector(t, t0, t1, t2, t3, t4, t4),
 			Filter:       filter,
 		})
@@ -1113,7 +1113,7 @@ func TestJuiceFSDestinationSkipsWANReadbackWhileRecordingBlake3(t *testing.T) {
 		return btrfs.Usage{TotalBytes: 100000, UsedBytes: 1000, FreeBytes: 99000}, nil
 	}
 
-	plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{InspectMount: inspector})
+	plan, err := planner.BuildPlanWithOptions(context.Background(), cfg, st, planner.Options{InspectMount: inspector})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1160,7 +1160,7 @@ func TestJuiceFSDestinationSkipsWANReadbackWhileRecordingBlake3(t *testing.T) {
 		_ = os.Chtimes(src2, old, old)
 		cfg.Mover.VerifyBlake3Remote = true
 
-		plan2, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{InspectMount: inspector})
+		plan2, err := planner.BuildPlanWithOptions(context.Background(), cfg, st, planner.Options{InspectMount: inspector})
 		if err != nil || len(plan2.Moves) != 1 {
 			t.Fatalf("expected 1 planned move for Vol02, got %+v err=%v", plan2, err)
 		}
@@ -1222,7 +1222,7 @@ func TestZeroByteFilesIgnoredBySpaceDemotion(t *testing.T) {
 		return btrfs.Usage{TotalBytes: 100000, UsedBytes: 1000, FreeBytes: 99000}, nil
 	}
 
-	plan, err := planner.BuildPlanWithOptions(cfg, nil, planner.Options{InspectMount: inspector})
+	plan, err := planner.BuildPlanWithOptions(context.Background(), cfg, nil, planner.Options{InspectMount: inspector})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1512,6 +1512,7 @@ func TestConcurrentSpaceOrderingAndFailedDrainGuard(t *testing.T) {
 		var op1Done atomic.Bool
 
 		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, plan, mover.Options{
+			UsageRefreshEvery: -1, // the plan's usage is made up
 			BeforeMove: func(ctx context.Context, op planner.MoveOp) {
 				name := op.Group.RelPaths[0]
 				switch name {
@@ -1579,7 +1580,8 @@ func TestConcurrentSpaceOrderingAndFailedDrainGuard(t *testing.T) {
 		}
 
 		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, plan, mover.Options{
-			Events: events.New(evDir),
+			UsageRefreshEvery: -1, // the plan's usage is made up
+			Events:            events.New(evDir),
 		})
 		if err != nil {
 			t.Fatalf("ExecuteWithOptions error: %v", err)
@@ -1801,6 +1803,7 @@ func TestSourceFanOutRWExclusivityAndWriterFence(t *testing.T) {
 			plan.Tiers = append(plan.Tiers, planner.TierSnapshot{Tier: tc, Usage: btrfs.Usage{TotalBytes: 1 << 20, UsedBytes: 1 << 10, FreeBytes: 1<<20 - 1<<10}})
 		}
 		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, plan, mover.Options{
+			UsageRefreshEvery: -1, // the plan's usage is made up
 			BeforeMove: func(ctx context.Context, op planner.MoveOp) {
 				mu.Lock()
 				startOrder = append(startOrder, op.Group.RelPaths[0])
@@ -1881,6 +1884,7 @@ func TestSourceFanOutRWExclusivityAndWriterFence(t *testing.T) {
 		bothDrainsActive := make(chan struct{})
 
 		sum, err := mover.ExecuteWithOptions(context.Background(), cfg, st, plan, mover.Options{
+			UsageRefreshEvery: -1, // the plan's usage is made up
 			BeforeMove: func(ctx context.Context, op planner.MoveOp) {
 				if op.SrcTierID == "ssdpool" {
 					if drainsArrived.Add(1) == 2 {

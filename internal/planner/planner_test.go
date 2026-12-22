@@ -1,6 +1,8 @@
 package planner_test
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -99,7 +101,7 @@ func (e *env) plan() *planner.Plan {
 	}
 	opts := e.opts
 	opts.InspectMount = func(mp, _ string) (btrfs.Usage, error) { return e.usage[mp], nil }
-	p, err := planner.BuildPlanWithOptions(e.cfg, e.st, opts)
+	p, err := planner.BuildPlanWithOptions(context.Background(), e.cfg, e.st, opts)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -730,4 +732,42 @@ func TestProactiveDrainLowestBudgetPriority(t *testing.T) {
 
 	e.opts.WholeBacklog = true
 	wantMoves(t, e.plan(), "promote hot t3->t1", "demote cold t2->t3")
+}
+
+func TestBuildPlanCancelled(t *testing.T) {
+	t.Run("before planning", func(t *testing.T) {
+		e := newEnv(t)
+		e.tier("t0", 0, tight, "")
+		e.tier("t1", 1, roomy, "")
+		e.file("t0", "a.bin", 4096, 30)
+		if err := e.cfg.NormalizeAndValidate(); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		opts := planner.Options{InspectMount: func(mp, _ string) (btrfs.Usage, error) { return e.usage[mp], nil }}
+		if p, err := planner.BuildPlanWithOptions(ctx, e.cfg, nil, opts); !errors.Is(err, context.Canceled) || p != nil {
+			t.Fatalf("plan=%v err=%v", p, err)
+		}
+	})
+
+	t.Run("while scanning", func(t *testing.T) {
+		e := newEnv(t)
+		e.tier("t0", 0, tight, "")
+		e.tier("t1", 1, roomy, "")
+		e.file("t0", "a.bin", 4096, 30)
+		if err := e.cfg.NormalizeAndValidate(); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// Each tier is inspected right before it is scanned: a SIGTERM arriving now must stop the plan.
+		opts := planner.Options{InspectMount: func(mp, _ string) (btrfs.Usage, error) {
+			cancel()
+			return e.usage[mp], nil
+		}}
+		if p, err := planner.BuildPlanWithOptions(ctx, e.cfg, nil, opts); !errors.Is(err, context.Canceled) || p != nil {
+			t.Fatalf("plan=%v err=%v", p, err)
+		}
+	})
 }

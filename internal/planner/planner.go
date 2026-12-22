@@ -1,6 +1,7 @@
 package planner
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"math"
@@ -348,14 +349,19 @@ type Options struct {
 }
 
 func BuildPlan(cfg *config.Config, st *store.Store) (*Plan, error) {
-	return BuildPlanWithOptions(cfg, st, Options{})
+	return BuildPlanWithOptions(context.Background(), cfg, st, Options{})
 }
 
 func BuildPlanWithInspector(cfg *config.Config, st *store.Store, inspect InspectMountFunc) (*Plan, error) {
-	return BuildPlanWithOptions(cfg, st, Options{InspectMount: inspect})
+	return BuildPlanWithOptions(context.Background(), cfg, st, Options{InspectMount: inspect})
 }
 
-func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*Plan, error) {
+// BuildPlanWithOptions scans every active tier and plans the moves. Cancelling ctx stops the tier scans and the
+// planning passes; it then returns ctx.Err() and no plan.
+func BuildPlanWithOptions(ctx context.Context, cfg *config.Config, st *store.Store, opts Options) (*Plan, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	inspect := opts.InspectMount
 	if inspect == nil {
 		inspect = btrfs.InspectMount
@@ -419,7 +425,7 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 			snap.ProjectedUsed = usage.UsedBytes
 			snap.DegradedReadOnly = !t.ReadOnly && usage.KernelReadOnly
 
-			groups, fileCount := scanTierRoot(cfg, t, fileHeat, dirHeat, skipExt, nowUnix)
+			groups, fileCount := scanTierRoot(ctx, cfg, t, fileHeat, dirHeat, skipExt, nowUnix)
 			snap.FileCount = fileCount
 			if t.MinFileSizeParsed > 0 {
 				snap.MinFileSize = &MinFileSizeStats{}
@@ -435,6 +441,9 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 		}(idx, tier)
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Detect shadowed relative paths across multiple tiers
 	pathTiers := make(map[string][]string)
@@ -654,6 +663,9 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 		maxRunBytes -= min(reserve, maxRunBytes/10)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Pass 1: Policy Alignment (skip degraded/RO source tiers since source unlink would fail with EROFS)
 	for srcIdx, groups := range tierGroups {
 		srcTier := cfg.Tiers[srcIdx]
@@ -678,6 +690,9 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Pass 2: Waterfall Demotions FIRST (frees physical space on fast tiers down to LowWatermarkPct before promotions
 	// write into them; promotions stop at promote_ceiling_pct, by default that same low watermark)
 	tierOrder := make([]int, len(cfg.Tiers))
@@ -777,6 +792,9 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 	// preventing runaway S3 downloads if the user pauses watching.
 	prestageSet := computeSlidingPrestageSet(cfg, tierGroups, heatSnap)
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Pass 3: Heat-Driven Promotions (Cold tiers rank >= 2 -> Warm/Hot, including rescuing hot files off degraded RO tiers)
 	type promoCandidate struct {
 		srcIdx int
@@ -828,6 +846,9 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 		placeInRanks(ActionPromote, p.srcIdx, p.g, p.target, cfg.Tiers[p.srcIdx].Rank-1, 1, func() string { return p.reason })
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Pass 4: Recall files below their tier's min_file_size (recall_small_files) to the nearest faster tier that
 	// accepts them. Last, so demotions have already made room and everything else has priority. No loop is
 	// possible: min_file_size keeps the file from being placed back.
@@ -848,6 +869,9 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// Pass 5: Proactive drain (mover.proactive_drain). Tiers still above their low watermark demote aged cold files
 	// down to it, but only into tiers that stay at or below their own low watermark, so a drain never starts a
 	// demotion further down. Last, so it only uses run budget nothing else needed. Without it a tier between its
@@ -888,6 +912,9 @@ func BuildPlanWithOptions(cfg *config.Config, st *store.Store, opts Options) (*P
 	if !filter.IsZero() {
 		fCopy := filter
 		planFilter = &fCopy
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return &Plan{
 		GeneratedAt:   now,
@@ -1082,7 +1109,10 @@ func coldEvictionScore(g *InodeGroup) float64 {
 	return (effectiveIdle * sizeFactor) / (1.0 + 4.0*g.HeatScore + 0.5*g.DirHeat)
 }
 
+// scanTierRoot walks t's storage root. Once ctx is cancelled it stops walking and returns what it found so far;
+// the caller checks ctx and discards the result.
 func scanTierRoot(
+	ctx context.Context,
 	cfg *config.Config,
 	t config.TierConfig,
 	fileHeat map[string]float64,
@@ -1099,6 +1129,9 @@ func scanTierRoot(
 	fileCount := 0
 
 	_ = filepath.WalkDir(t.StorageRoot, func(path string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		if err != nil {
 			return nil
 		}
