@@ -27,6 +27,7 @@ type env struct {
 	t             *testing.T
 	root, cfg     string
 	marker, extra string
+	moverExtra    string // more mover settings, each starting with ", "
 }
 
 // newEnv has n files on tier slow that policy moves to tier fast.
@@ -63,8 +64,8 @@ lock_path: %[1]s/mover.lock
 rules:
   - {name: up, extensions: [.bin], min_tier_rank: 0, max_tier_rank: 0}
 heat: {half_life_hours: 168}
-mover: {min_file_age_minutes: 1, verify_blake3: true}
-`, e.root, e.extra)
+mover: {min_file_age_minutes: 1, verify_blake3: true%[3]s}
+`, e.root, e.extra, e.moverExtra)
 	if err := os.WriteFile(e.cfg, []byte(yaml), 0o644); err != nil {
 		e.t.Fatal(err)
 	}
@@ -417,5 +418,43 @@ func TestRunConcurrencyFlag(t *testing.T) {
 	}
 	if code, out := e.runWait("run", "--config", e.cfg, "--concurrency", "2"); code != 0 || e.count("fast") != 2 {
 		t.Fatalf("expected clean run with --concurrency 2, got code=%d out=%s", code, out)
+	}
+}
+
+func TestRunTimeLimit(t *testing.T) {
+	e := newEnv(t, 400, 512<<10)
+	e.enableEvents()
+	e.moverExtra = ", max_run_duration: 1ms"
+	e.write()
+	code, out := e.runWait("run", "--config", e.cfg, "--drain-marker", e.marker)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	moved, left := e.count("fast"), e.count("slow")
+	if moved+left != 400 || left == 0 || len(e.leftovers()) != 0 {
+		t.Fatalf("moved=%d left=%d leftovers=%v", moved, left, e.leftovers())
+	}
+	if _, err := os.Stat(e.marker); err == nil {
+		t.Fatal("the time limit must not leave the drain marker: the post-run steps still run")
+	}
+	if !strings.Contains(out, "time limit: mover.max_run_duration 1ms reached") {
+		t.Fatal(out)
+	}
+	end := e.wantEnd("time_limit", "execute")
+	if int(end["succeeded"].(float64)) != moved || int(end["not_started"].(float64)) != left {
+		t.Fatalf("moved=%d left=%d end=%v", moved, left, end)
+	}
+}
+
+func TestRunTimeLimitNotReached(t *testing.T) {
+	e := newEnv(t, 3, 100)
+	e.enableEvents()
+	e.moverExtra = ", max_run_duration: 1h"
+	e.write()
+	if code, out := e.runWait("run", "--config", e.cfg); code != 0 || e.count("fast") != 3 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	if end := e.wantEnd("ok", "execute"); end["not_started"] != nil {
+		t.Fatalf("end=%v", end)
 	}
 }

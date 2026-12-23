@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -58,8 +61,15 @@ func runEvents(args []string) {
 		if st != nil {
 			defer st.Close()
 		}
+		// The mover stops this unit when it starts. A stop ends the scan at once and is not a failure.
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
 		start := time.Now()
-		plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{Filter: filter, WholeBacklog: true})
+		plan, err := planner.BuildPlanWithOptions(ctx, cfg, st, planner.Options{Filter: filter, WholeBacklog: true})
+		if err != nil && ctx.Err() != nil {
+			log.Printf("projection: stopped after %s, nothing recorded", time.Since(start).Round(time.Second))
+			return
+		}
 		if err != nil {
 			log.Fatalf("plan error: %v", err)
 		}

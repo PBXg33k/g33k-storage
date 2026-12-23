@@ -24,7 +24,8 @@ import (
 // runMover returns the exit code instead of exiting, so every deferred cleanup runs.
 //
 // SIGUSR1 drains: the current move is completed, no more are started and the run ends normally.
-// SIGTERM and SIGINT abort the current copy, also while draining.
+// mover.max_run_duration ends the run the same way, but leaves no drain marker: the post-run steps still run.
+// SIGTERM and SIGINT abort the current copy, also while draining, and stop planning.
 func runMover(args []string) int {
 	usr1 := make(chan os.Signal, 1)
 	signal.Notify(usr1, syscall.SIGUSR1)
@@ -80,6 +81,7 @@ type moverRun struct {
 	started time.Time
 	stage   string
 	sum     *mover.Summary
+	planned int // moves in the plan
 }
 
 func (r *moverRun) moveOnce(ctx context.Context, cfgPath, maxBytes string, concurrencyOverride *int, tfFlags *targetFilterFlags) (int, error) {
@@ -146,10 +148,14 @@ func (r *moverRun) moveOnce(ctx context.Context, cfgPath, maxBytes string, concu
 	}
 	r.stage = "plan"
 	planStart := time.Now()
-	plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{Filter: filter})
+	plan, err := planner.BuildPlanWithOptions(ctx, cfg, st, planner.Options{Filter: filter})
 	if err != nil {
+		if ctx.Err() != nil {
+			log.Printf("stopped while planning, after %s", time.Since(planStart).Round(time.Second))
+		}
 		return 1, fmt.Errorf("plan error: %w", err)
 	}
+	r.planned = len(plan.Moves)
 	if len(plan.DegradedTiers) > 0 {
 		log.Printf("WARNING: degraded read-only tier(s) detected [%s] — routing waterfall around degraded tier(s)",
 			strings.Join(plan.DegradedTiers, ", "))
@@ -167,6 +173,7 @@ func (r *moverRun) moveOnce(ctx context.Context, cfgPath, maxBytes string, concu
 	opts.Events.Emit(planned)
 
 	r.stage = "execute"
+	opts.MaxDuration = cfg.Mover.MaxRunDurationParsed
 	sum, err := mover.ExecuteWithOptions(ctx, cfg, st, plan, *opts)
 	r.sum = sum
 	if err != nil {
@@ -177,6 +184,9 @@ func (r *moverRun) moveOnce(ctx context.Context, cfgPath, maxBytes string, concu
 	}
 	if sum.Drained {
 		log.Printf("drained: %d planned move(s) not started", len(plan.Moves)-sum.Attempted)
+	} else if sum.TimeCapped {
+		log.Printf("time limit: mover.max_run_duration %s reached, %d planned move(s) left for the next run",
+			cfg.Mover.MaxRunDurationParsed, len(plan.Moves)-sum.Attempted)
 	}
 	log.Printf("done: %s", summaryLine(sum))
 	if sum.Failed > 0 {
@@ -202,8 +212,16 @@ func (r *moverRun) end(code int, err error) {
 		if s.Failed > 0 {
 			ev.Status = events.StatusPartial
 		}
+		// A backlog left behind matters more to whoever starts the next run than failed moves, which the
+		// counters show; a drain was asked for by someone, so it wins over the time limit.
+		if s.TimeCapped {
+			ev.Status = events.StatusTimeLimit
+		}
 		if s.Drained {
 			ev.Status = events.StatusDrained
+		}
+		if s.Drained || s.TimeCapped {
+			ev.NotStarted = max(r.planned-s.Attempted, 0)
 		}
 	}
 	if err != nil {

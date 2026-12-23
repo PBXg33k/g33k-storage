@@ -10,12 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/PBXg33k/g33k-storage/internal/btrfs"
 	"github.com/PBXg33k/g33k-storage/internal/config"
 	"github.com/PBXg33k/g33k-storage/internal/events"
 	"github.com/PBXg33k/g33k-storage/internal/planner"
@@ -40,6 +42,9 @@ type Summary struct {
 	BytesMoved      uint64
 	PeakConcurrency int
 	Drained         bool // stopped between moves because a drain was requested
+	// TimeCapped means the run reached Options.MaxDuration with planned moves left, finished the moves in
+	// progress and started no more.
+	TimeCapped bool
 }
 
 type Options struct {
@@ -58,6 +63,46 @@ type Options struct {
 	// TierRetryAfter is how long moves to or from a tier that failed its check are skipped before one move may
 	// probe it again. 0 means DefaultTierRetryAfter.
 	TierRetryAfter time.Duration
+	// MaxDuration, when > 0, ends the run like a drain once Execute has run this long: moves in progress
+	// finish, no more start, and Summary.TimeCapped is set if planned moves were left. It is not an error.
+	MaxDuration time.Duration
+	// UsageRefreshEvery is how often the usage of the run's destination tiers is read again while moving, the
+	// first time when the first move is about to start. 0 means DefaultUsageRefreshEvery, < 0 never. Dry runs
+	// never refresh.
+	UsageRefreshEvery time.Duration
+	// InspectMount reads a tier's usage for that refresh. nil means btrfs.InspectMount, as the planner uses.
+	InspectMount func(mountPoint, fsType string) (btrfs.Usage, error)
+}
+
+// DefaultUsageRefreshEvery is how often a run reads its destination tiers' usage again. The plan's usage is
+// from before the scan, which takes up to an hour, and a run then moves for hours: deletions and new files
+// change the free space meanwhile.
+const DefaultUsageRefreshEvery = 5 * time.Minute
+
+// usageRefreshTimeout bounds one refresh. A tier that has not answered keeps its last usage, and is not asked
+// again until that call returns.
+const usageRefreshTimeout = 15 * time.Second
+
+// moveProgress is what a move in progress has done so far that a usage refresh can already see on disk.
+type moveProgress struct {
+	written        atomic.Int64 // bytes in the destination temp file or, after the rename, the destination file
+	removingSource atomic.Bool  // set right before the source paths are removed
+}
+
+// refreshedLiveUsed turns a tier's fresh used bytes into the accounting's liveUsed, so that liveUsed plus the
+// tier's in-flight reservations (the full size of each move into it) stays the tier's usage once those moves
+// are done, and finishing a move (+size on the destination, -size on the source) keeps it right:
+//   - written: bytes the moves in progress into the tier have already written. statfs counts them and their
+//     reservation counts them again, so they are taken off.
+//   - removedPending: sizes of moves out of the tier that are removing their source but have not been
+//     handled yet. statfs may no longer count them, and handling will take them off again, so they are added.
+func refreshedLiveUsed(statUsed, written, removedPending uint64) uint64 {
+	if written > statUsed {
+		statUsed = 0
+	} else {
+		statUsed -= written
+	}
+	return statUsed + removedPending
 }
 
 // DefaultTierRetryAfter is how long the mover leaves a tier alone after it failed its check, for example an NFS
@@ -101,6 +146,19 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 		default:
 			return false
 		}
+	}
+	var capC <-chan time.Time // the time cap; armed when the first move is about to be dispatched
+	timeCapped := false
+	reachedTimeCap := func() bool {
+		if !timeCapped {
+			select {
+			case <-capC:
+				timeCapped = true
+				log.Printf("[mover] max_run_duration %s reached: finishing the moves in progress, starting no more", opts.MaxDuration)
+			default:
+			}
+		}
+		return timeCapped
 	}
 	if draining() {
 		sum.Drained = true
@@ -254,6 +312,31 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 		}
 	}
 
+	refreshEvery := opts.UsageRefreshEvery
+	if refreshEvery == 0 {
+		refreshEvery = DefaultUsageRefreshEvery
+	}
+	inspectMount := opts.InspectMount
+	if inspectMount == nil {
+		inspectMount = btrfs.InspectMount
+	}
+	var refreshTiers []string // tracked destination tiers of this run
+	{
+		seen := make(map[string]bool)
+		for _, op := range plan.Moves {
+			if _, ok := spaceByID[op.DstTierID]; ok && !seen[op.DstTierID] {
+				seen[op.DstTierID] = true
+				refreshTiers = append(refreshTiers, op.DstTierID)
+			}
+		}
+		sort.Strings(refreshTiers)
+	}
+	if dryRun || refreshEvery < 0 {
+		refreshTiers = nil
+	}
+	var lastRefresh time.Time
+	inspecting := make(map[string]chan struct{}) // closed when that tier's last inspect returned
+
 	type queuedMove struct {
 		idx int
 	}
@@ -279,8 +362,9 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 	pendingCount := len(plan.Moves)
 
 	type inFlightMove struct {
-		idx int
-		op  planner.MoveOp
+		idx      int
+		op       planner.MoveOp
+		progress *moveProgress
 	}
 	inFlight := make(map[int]inFlightMove, maxWorkers)
 
@@ -411,6 +495,90 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 			}
 		}
 		return false
+	}
+
+	// refreshUsage reads the usage of refreshTiers again and resets their liveUsed (see refreshedLiveUsed). It runs
+	// on this goroutine, so no move is handled while it waits; the moves keep copying.
+	refreshUsage := func() {
+		// Read written before and after statfs and keep the smaller: a move may grow its temp file meanwhile
+		// (statfs then sees less of it) or a failed move may delete it (statfs then sees none of it).
+		writtenTo := func() map[string]uint64 {
+			m := make(map[string]uint64, len(refreshTiers))
+			for _, w := range inFlight {
+				if n := w.progress.written.Load(); n > 0 {
+					m[w.op.DstTierID] += uint64(n)
+				}
+			}
+			return m
+		}
+		writtenBefore := writtenTo()
+		type usageResult struct {
+			id  string
+			u   btrfs.Usage
+			err error
+		}
+		results := make(chan usageResult, len(refreshTiers))
+		launched := 0
+		for _, id := range refreshTiers {
+			if done, ok := inspecting[id]; ok {
+				select {
+				case <-done:
+				default:
+					continue // still waiting for the previous call
+				}
+			}
+			t := tiersByID[id]
+			done := make(chan struct{})
+			inspecting[id] = done
+			launched++
+			go func() {
+				defer close(done)
+				var u btrfs.Usage
+				var err error
+				if t.IsNetwork() {
+					// Probe first: statfs on a hung NFS mount would block for good.
+					err = verifyTier(t)
+				}
+				if err == nil {
+					u, err = inspectMount(t.MountPoint, t.FSType)
+				}
+				results <- usageResult{id: t.ID, u: u, err: err}
+			}()
+		}
+		timeout := time.NewTimer(usageRefreshTimeout)
+		defer timeout.Stop()
+		for got := 0; got < launched; got++ {
+			var r usageResult
+			select {
+			case r = <-results:
+			case <-timeout.C:
+				log.Printf("[mover] usage refresh: %d tier(s) did not answer within %s, keeping their last usage", launched-got, usageRefreshTimeout)
+				return
+			case <-ctx.Done():
+				return
+			}
+			ts := spaceByID[r.id]
+			if r.err != nil || r.u.TotalBytes == 0 {
+				log.Printf("[mover] usage refresh: tier %s: keeping its last usage (%v)", r.id, r.err)
+				continue
+			}
+			// Read after statfs returned: a move that flagged its source removal before then is counted, also
+			// if the removal itself came after statfs (conservative).
+			var removedPending uint64
+			for _, w := range inFlight {
+				if w.op.SrcTierID == r.id && !w.op.RescueReadOnly && w.progress.removingSource.Load() {
+					removedPending += moveBytes(w.op)
+				}
+			}
+			written := min(writtenBefore[r.id], writtenTo()[r.id])
+			old := ts.liveUsed
+			ts.liveUsed = refreshedLiveUsed(r.u.UsedBytes, written, removedPending)
+			ts.totalBytes = r.u.TotalBytes
+			if diff := int64(ts.liveUsed) - int64(old); diff >= 1<<30 || diff <= -(1<<30) {
+				log.Printf("[mover] usage refresh: tier %s used %s -> %s (%.1f%%)", r.id,
+					humanize.IBytes(old), humanize.IBytes(ts.liveUsed), float64(ts.liveUsed)*100/float64(ts.totalBytes))
+			}
+		}
 	}
 
 	var bufPool [][]byte
@@ -612,7 +780,18 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 		return spaceStatus(idx, op)
 	}
 
+	// The time cap counts from here, after planning and the setup above (the open-file scan can take a while).
+	if opts.MaxDuration > 0 {
+		capTimer := time.NewTimer(opts.MaxDuration)
+		defer capTimer.Stop()
+		capC = capTimer.C
+	}
 	for pendingCount > 0 || activeWorkers > 0 {
+		if !stopDispatch && pendingCount > 0 && activeWorkers < maxWorkers && len(refreshTiers) > 0 &&
+			ctx.Err() == nil && time.Since(lastRefresh) >= refreshEvery {
+			refreshUsage()
+			lastRefresh = time.Now()
+		}
 		if !stopDispatch {
 			for pendingCount > 0 && activeWorkers < maxWorkers {
 				if ctx.Err() != nil {
@@ -622,6 +801,11 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 				}
 				if draining() {
 					sum.Drained = true
+					stopDispatch = true
+					break
+				}
+				if reachedTimeCap() {
+					sum.TimeCapped = true
 					stopDispatch = true
 					break
 				}
@@ -722,7 +906,8 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 				if ts, ok := spaceByID[op.DstTierID]; ok {
 					ts.inFlightIn += sz
 				}
-				inFlight[item.idx] = inFlightMove{idx: item.idx, op: op}
+				progress := &moveProgress{}
+				inFlight[item.idx] = inFlightMove{idx: item.idx, op: op, progress: progress}
 				activeWorkers++
 				if activeWorkers > sum.PeakConcurrency {
 					sum.PeakConcurrency = activeWorkers
@@ -740,7 +925,7 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 					if ctx.Err() != nil {
 						err = ctx.Err()
 					} else {
-						digestHex, err = moveInodeGroup(ctx, cfg, srcTier, dstTier, op, buf, verifyTier)
+						digestHex, err = moveInodeGroup(ctx, cfg, srcTier, dstTier, op, buf, verifyTier, progress)
 					}
 					doneCh <- moveResult{
 						idx:        idx,
@@ -767,6 +952,13 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 			case <-opts.Drain:
 				if pendingCount > 0 {
 					sum.Drained = true
+				}
+				stopDispatch = true
+			case <-capC:
+				timeCapped = true
+				if pendingCount > 0 {
+					log.Printf("[mover] max_run_duration %s reached: finishing the moves in progress, starting no more", opts.MaxDuration)
+					sum.TimeCapped = true
 				}
 				stopDispatch = true
 			case <-ctx.Done():
@@ -812,7 +1004,11 @@ func moveInodeGroup(
 	op planner.MoveOp,
 	buf []byte,
 	verifyTier func(config.TierConfig) error,
+	progress *moveProgress,
 ) (string, error) {
+	if progress == nil {
+		progress = &moveProgress{}
+	}
 	primaryRel := filepath.FromSlash(op.Group.RelPaths[0])
 	if err := verifyTier(srcTier); err != nil {
 		return "", &tierUnavailableError{tierID: srcTier.ID, role: "source", err: err}
@@ -859,6 +1055,7 @@ func moveInodeGroup(
 	defer func() {
 		_ = dstFile.Close()
 		if cleanupTmp {
+			progress.written.Store(0) // before the removal, so a usage refresh never misses bytes still on disk
 			_ = os.Remove(tmpPath)
 		}
 	}()
@@ -888,6 +1085,7 @@ func moveInodeGroup(
 				return "", io.ErrShortWrite
 			}
 			written += int64(nw)
+			progress.written.Store(written)
 			if written-lastAdvise >= fadviseWindow {
 				_ = unix.Fadvise(int(srcFile.Fd()), lastAdvise, written-lastAdvise, unix.FADV_DONTNEED)
 				if !isRemoteJuiceFS {
@@ -984,10 +1182,12 @@ func moveInodeGroup(
 		sibRel := filepath.FromSlash(sibSlash)
 		dstSib := filepath.Join(dstTier.StorageRoot, sibRel)
 		if err := ensureParentDirs(srcTier.StorageRoot, dstTier.StorageRoot, sibRel); err != nil {
+			progress.written.Store(0)
 			rollbackDestinations(dstPrimary, createdSiblings)
 			return "", fmt.Errorf("mkdir sibling parent: %w", err)
 		}
 		if err := os.Link(dstPrimary, dstSib); err != nil {
+			progress.written.Store(0)
 			rollbackDestinations(dstPrimary, createdSiblings)
 			return "", fmt.Errorf("hardlink sibling %s -> %s: %w", dstPrimary, dstSib, err)
 		}
@@ -1002,6 +1202,7 @@ func moveInodeGroup(
 	}
 
 	// Remove source paths only after every destination link is safely synced
+	progress.removingSource.Store(true)
 	for _, rpSlash := range op.Group.RelPaths {
 		srcP := filepath.Join(srcTier.StorageRoot, filepath.FromSlash(rpSlash))
 		if err := os.Remove(srcP); err != nil && !os.IsNotExist(err) {

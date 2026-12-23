@@ -148,7 +148,7 @@ With `events.dir` set, g33k-storage appends one JSON object per line to `YYYY-MM
 
 | `type` | Content |
 |---|---|
-| `run_start`, `run_planned`, `run_end` | Every non-dry run, including runs that fail before moving anything. `run_end.status` is `ok`, `partial`, `failed`, `cancelled` or `drained`. |
+| `run_start`, `run_planned`, `run_end` | Every non-dry run, including runs that fail before moving anything. `run_end.status` is `ok`, `partial`, `failed`, `cancelled`, `drained` or `time_limit`; a drained or time-limited run also records `not_started`, the planned moves it left. |
 | `move`, `move_failed`, `move_skipped` | One per move: cause, reason, rule, tiers and their ranks, size, paths, duration, error |
 | `unit_result` | systemd's verdict on the service, for failed starts and kills |
 | `tier_usage` | State and usage of every tier, from `g33k-events-usage.timer` |
@@ -164,7 +164,8 @@ With `events.dir` set, g33k-storage appends one JSON object per line to `YYYY-MM
 `max_recall_files_per_run`, and records each tier's usage at plan time, projected usage, and bytes in and out. It takes
 the same tier filter flags as `run`, and applies holds the same way. Planning scans every tier, so run it from a timer
 that waits for the previous projection to finish (`OnUnitInactiveSec`), not every few minutes, and skip it while the
-mover runs. The projection is a single pass: heat keeps changing, and files written later are not in it.
+mover runs. `SIGTERM` or `SIGINT` stops the scan at once; the projection then records nothing and exits 0, so a
+mover start that stops its unit does not mark it failed. The projection is a single pass: heat keeps changing, and files written later are not in it.
 
 ### Statistics daemon
 
@@ -199,13 +200,34 @@ g33k-statsd serve --events <dir> --db <dir>/stats.db --timezone Europe/London
 | Signal | Effect |
 |---|---|
 | `SIGUSR1` | **Drain:** finish the move in progress, start no more, end with the normal exit code. During planning, the plan finishes and nothing is moved. |
-| `SIGTERM`, `SIGINT` | Abort the copy in progress (the temp file is removed, the source is untouched) and exit 1. Also works while draining. |
+| `SIGTERM`, `SIGINT` | Abort the copy in progress (the temp file is removed, the source is untouched) and exit 1. Also works while draining. During planning, the scan stops at once and the run ends `cancelled` at stage `plan`. |
 
 ```bash
 sudo systemctl kill -s SIGUSR1 --kill-whom=main g33k-mover.service
 ```
 
 The example unit passes `--drain-marker`, so a drained run skips `sync-critical` and `fstrim`. While a drained run is still finishing, a timer cannot start the next one: send `SIGTERM` if it has to end by a certain time.
+
+### Time limit
+
+`mover.max_run_duration` (for example `4h`; empty or `0`, the default, means no limit) ends a run the way a drain
+does once it has been moving files for that long: moves in progress finish, no more start, and the run exits with its
+normal exit code. The time counts from the end of planning. The run ends with `run_end.status` `time_limit` and
+`not_started` set, and logs `time limit: ... N planned move(s) left for the next run`, so whatever starts the next run
+can tell a backlog is left. A long backlog is then worked off in several shorter runs, each planned with fresh usage,
+heat and deletions, instead of one run moving for many hours on a plan made at its start.
+
+Unlike `SIGUSR1`, the time limit leaves no drain marker, so `sync-critical` and `fstrim` still run after it. A drain is
+asked for by someone now and then; the time limit ends every run while a backlog lasts, and skipping those steps would
+then skip them for as long as the backlog lasts. The next mover start stops a trim that is still running, as usual.
+
+### Free space while moving
+
+A run reads the usage of the tiers it moves files into again right before its first move and then every 5 minutes,
+and uses it to decide whether a move still fits (it waits for an earlier move off that tier, or skips with
+`no_space` once such a move failed). The plan's usage is from before the scan, which can take an hour, and a run can
+move for hours: deletions free room, and new files take it. Bytes that moves in progress have already written count
+once. A tier that does not answer within 15 seconds keeps its last usage. Dry runs keep the plan's usage.
 
 ---
 

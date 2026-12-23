@@ -285,7 +285,9 @@ func runPlan(args []string) {
 		defer st.Close()
 	}
 
-	plan, err := planner.BuildPlanWithOptions(cfg, st, planner.Options{Filter: filter})
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	plan, err := planner.BuildPlanWithOptions(ctx, cfg, st, planner.Options{Filter: filter})
 	if err != nil {
 		log.Fatalf("plan error: %v", err)
 	}
