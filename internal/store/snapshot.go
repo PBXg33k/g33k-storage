@@ -2,6 +2,7 @@ package store
 
 import (
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -27,7 +28,27 @@ const (
 	snapPrefix  = "state-"
 	snapSuffix  = ".db.gz"
 	snapTimeFmt = "20060102T150405Z"
+
+	// Staging copies live next to the DB they come from, in directories with these prefixes. Only the
+	// snapshot that made one uses it, so with the snapshot lock held any one found is left over from a
+	// snapshot or restore that was killed (systemd's stop timeout sends SIGTERM, then SIGKILL).
+	snapStagePrefix    = ".snap-"
+	restoreStagePrefix = ".restore-"
 )
+
+// stageHeadroom is what must stay free on the staging file system once the copy is made, so the live DB
+// next to it can still grow: a full tmpfs gives heatd and the mover SQLITE_FULL.
+func stageHeadroom(total uint64) uint64 { return max(total/20, 64<<20) }
+
+// statfs reports the space available to an unprivileged writer and the size of the file system at path.
+// Tests replace it.
+var statfs = func(path string) (avail, total uint64, err error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, 0, err
+	}
+	return st.Bavail * uint64(st.Bsize), st.Blocks * uint64(st.Bsize), nil
+}
 
 // ErrNoSnapshot is returned by Restore when no snapshot passes verification.
 var ErrNoSnapshot = errors.New("no valid snapshot found")
@@ -52,11 +73,17 @@ type SnapshotOptions struct {
 	KeepDaily  int
 	Force      bool // bypass the row-count collapse guard
 	Now        time.Time
+	// Ctx stops a snapshot early (SIGTERM), removing its staging copy. Nil means never.
+	Ctx context.Context
 }
 
 // IntegrityCheck opens path on its own and runs a full integrity check. It must never be called by
 // heatd on a DB located on a watched mount (see heatd.CheckDatabaseNotWatched).
 func IntegrityCheck(path string) (Counts, error) {
+	return integrityCheck(context.Background(), path)
+}
+
+func integrityCheck(ctx context.Context, path string) (Counts, error) {
 	var c Counts
 	if _, err := os.Stat(path); err != nil {
 		return c, err
@@ -67,10 +94,10 @@ func IntegrityCheck(path string) (Counts, error) {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("PRAGMA temp_store=MEMORY;"); err != nil {
+	if _, err := db.ExecContext(ctx, "PRAGMA temp_store=MEMORY;"); err != nil {
 		return c, err
 	}
-	if err := checkPragma(db, "integrity_check(5)"); err != nil {
+	if err := checkPragma(ctx, db, "integrity_check(5)"); err != nil {
 		return c, err
 	}
 	for _, q := range []struct {
@@ -80,15 +107,15 @@ func IntegrityCheck(path string) (Counts, error) {
 		{"file_heat", &c.FileHeat}, {"dir_heat", &c.DirHeat},
 		{"file_hashes", &c.FileHashes}, {"move_history", &c.MoveHistory},
 	} {
-		if err := db.QueryRow("SELECT COUNT(*) FROM " + q.table).Scan(q.dst); err != nil {
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+q.table).Scan(q.dst); err != nil {
 			return c, fmt.Errorf("count %s: %w", q.table, err)
 		}
 	}
 	return c, nil
 }
 
-func checkPragma(db *sql.DB, pragma string) error {
-	rows, err := db.Query("PRAGMA " + pragma)
+func checkPragma(ctx context.Context, db *sql.DB, pragma string) error {
+	rows, err := db.QueryContext(ctx, "PRAGMA "+pragma)
 	if err != nil {
 		return fmt.Errorf("%s: %w", pragma, err)
 	}
@@ -113,7 +140,9 @@ func checkPragma(db *sql.DB, pragma string) error {
 }
 
 // Snapshot publishes a verified, compressed copy of the DB at src. It returns published=false when
-// nothing changed since the newest snapshot. Staging happens next to src (tmpfs).
+// nothing changed since the newest snapshot. Staging happens next to src (tmpfs): it is fast, adds no
+// wear and stays off the fanotify-watched tiers. Callers must serialize snapshots (the snapshot lock):
+// staging copies left by killed snapshots are removed first, as is this one when o.Ctx ends.
 func Snapshot(src string, o SnapshotOptions) (path string, published bool, err error) {
 	if o.Dir == "" {
 		return "", false, errors.New("snapshot dir not configured")
@@ -124,7 +153,17 @@ func Snapshot(src string, o SnapshotOptions) (path string, published bool, err e
 	if o.Now.IsZero() {
 		o.Now = time.Now()
 	}
-	stageDir, err := os.MkdirTemp(filepath.Dir(src), ".snap-")
+	ctx := o.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := RemoveStaleStages(filepath.Dir(src), snapStagePrefix); err != nil {
+		return "", false, err
+	}
+	if err := checkStageSpace(src); err != nil {
+		return "", false, err
+	}
+	stageDir, err := os.MkdirTemp(filepath.Dir(src), snapStagePrefix)
 	if err != nil {
 		return "", false, err
 	}
@@ -132,14 +171,17 @@ func Snapshot(src string, o SnapshotOptions) (path string, published bool, err e
 	stage := filepath.Join(stageDir, "state.db")
 
 	// VACUUM INTO runs in one read transaction, so concurrent writers neither restart nor tear it.
-	if err := vacuumInto(src, stage); err != nil {
+	if err := vacuumInto(ctx, src, stage); err != nil {
 		return "", false, err
 	}
-	counts, err := IntegrityCheck(stage)
+	counts, err := integrityCheck(ctx, stage)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", false, ctx.Err()
+		}
 		return "", false, fmt.Errorf("refusing to publish: %w", err)
 	}
-	sum, size, err := fileSHA256(stage)
+	sum, size, err := fileSHA256(ctx, stage)
 	if err != nil {
 		return "", false, err
 	}
@@ -154,7 +196,7 @@ func Snapshot(src string, o SnapshotOptions) (path string, published bool, err e
 		if unchanged || guard != nil {
 			// Only an intact snapshot may suppress publishing. Restore skips damaged ones, so the live
 			// DB may legitimately descend from an older snapshot.
-			valid, verr := newestValidMeta(o.Dir)
+			valid, verr := newestValidMeta(ctx, o.Dir)
 			if verr != nil {
 				return "", false, verr
 			}
@@ -173,18 +215,87 @@ func Snapshot(src string, o SnapshotOptions) (path string, published bool, err e
 
 	name := snapPrefix + o.Now.UTC().Format(snapTimeFmt) + snapSuffix
 	hourly := filepath.Join(o.Dir, "hourly")
-	if err := publish(stage, hourly, name, meta); err != nil {
+	if err := publish(ctx, stage, hourly, name, meta); err != nil {
 		return "", false, err
 	}
 	daily := filepath.Join(o.Dir, "daily")
 	if !hasSnapshotForDay(daily, o.Now) {
-		if err := publish(stage, daily, name, meta); err != nil {
+		if err := publish(ctx, stage, daily, name, meta); err != nil {
 			return "", false, err
 		}
 	}
 	prune(hourly, o.KeepHourly)
 	prune(daily, o.KeepDaily)
 	return filepath.Join(hourly, name), true, nil
+}
+
+// RemoveStaleStages removes the staging directories with prefix in dir. Only call it with the snapshot
+// lock held (or before anything else runs, as restore does), so none of them can still be in use.
+func RemoveStaleStages(dir, prefix string) error {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		n := treeSize(p)
+		if err := os.RemoveAll(p); err != nil {
+			return fmt.Errorf("remove stale staging copy: %w", err)
+		}
+		log.Printf("[db] removed stale staging copy %s (%s) left by an interrupted snapshot or restore", p, mib(n))
+	}
+	return nil
+}
+
+// StageSizes returns how many staging directories (of snapshots and restores) dir holds and their size.
+func StageSizes(dir string) (n int, size uint64) {
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		if e.IsDir() && (strings.HasPrefix(e.Name(), snapStagePrefix) || strings.HasPrefix(e.Name(), restoreStagePrefix)) {
+			n++
+			size += treeSize(filepath.Join(dir, e.Name()))
+		}
+	}
+	return n, size
+}
+
+func treeSize(dir string) uint64 {
+	var n uint64
+	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if fi, err := d.Info(); err == nil {
+				n += uint64(fi.Size())
+			}
+		}
+		return nil
+	})
+	return n
+}
+
+func mib(n uint64) string { return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20)) }
+
+// checkStageSpace refuses to stage a copy of src next to it unless the copy fits with headroom to spare:
+// running the file system full would fail the live DB's writers, not just this snapshot.
+func checkStageSpace(src string) error {
+	var need uint64
+	for _, p := range []string{src, src + "-wal"} {
+		if fi, err := os.Stat(p); err == nil {
+			need += uint64(fi.Size())
+		}
+	}
+	dir := filepath.Dir(src)
+	avail, total, err := statfs(dir)
+	if err != nil {
+		return fmt.Errorf("staging space: %w", err)
+	}
+	if reserve := stageHeadroom(total); avail < need+reserve {
+		return fmt.Errorf("not enough space to stage a snapshot in %s: %s free, the copy needs up to %s and %s must stay free for the live DB",
+			dir, mib(avail), mib(need), mib(reserve))
+	}
+	return nil
 }
 
 // checkCollapse guards against an accidentally empty or reset live DB replacing good snapshots.
@@ -211,6 +322,12 @@ func Restore(dst, dir string) (from string, err error) {
 			return "", fmt.Errorf("%s exists without a main DB; refusing to restore next to it", dst+suffix)
 		}
 	}
+	// The DB is missing, so nothing runs that could be using a staging copy next to it.
+	for _, prefix := range []string{restoreStagePrefix, snapStagePrefix} {
+		if err := RemoveStaleStages(filepath.Dir(dst), prefix); err != nil {
+			return "", err
+		}
+	}
 	for _, p := range listSnapshots(dir) {
 		if err := restoreOne(p, dst); err != nil {
 			log.Printf("[db] snapshot %s rejected: %v", p, err)
@@ -226,7 +343,7 @@ func restoreOne(snap, dst string) error {
 	if err != nil {
 		return err
 	}
-	stageDir, err := os.MkdirTemp(filepath.Dir(dst), ".restore-")
+	stageDir, err := os.MkdirTemp(filepath.Dir(dst), restoreStagePrefix)
 	if err != nil {
 		return err
 	}
@@ -235,7 +352,7 @@ func restoreOne(snap, dst string) error {
 	if err := gunzipTo(snap, stage); err != nil {
 		return err
 	}
-	sum, _, err := fileSHA256(stage)
+	sum, _, err := fileSHA256(context.Background(), stage)
 	if err != nil {
 		return err
 	}
@@ -249,7 +366,7 @@ func restoreOne(snap, dst string) error {
 	return os.Link(stage, dst)
 }
 
-func vacuumInto(src, dst string) error {
+func vacuumInto(ctx context.Context, src, dst string) error {
 	db, err := sql.Open("sqlite", src)
 	if err != nil {
 		return err
@@ -257,11 +374,14 @@ func vacuumInto(src, dst string) error {
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	for _, p := range []string{"PRAGMA busy_timeout=30000;", "PRAGMA temp_store=MEMORY;"} {
-		if _, err := db.Exec(p); err != nil {
+		if _, err := db.ExecContext(ctx, p); err != nil {
 			return err
 		}
 	}
-	if _, err := db.Exec("VACUUM INTO ?", dst); err != nil {
+	if _, err := db.ExecContext(ctx, "VACUUM INTO ?", dst); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("vacuum into: %w", err)
 	}
 	return nil
@@ -269,7 +389,7 @@ func vacuumInto(src, dst string) error {
 
 // publish writes metadata first and the snapshot last, each fsynced and renamed, so a snapshot that
 // is visible is always complete.
-func publish(stage, dir, name string, meta SnapshotMeta) error {
+func publish(ctx context.Context, stage, dir, name string, meta SnapshotMeta) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -294,7 +414,7 @@ func publish(stage, dir, name string, meta SnapshotMeta) error {
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(gz, in); err != nil {
+		if _, err := io.Copy(gz, ctxReader{ctx, in}); err != nil {
 			return err
 		}
 		return gz.Close()
@@ -354,14 +474,27 @@ func gunzipTo(src, dst string) error {
 	return out.Close()
 }
 
-func fileSHA256(path string) (string, int64, error) {
+// ctxReader fails reads once ctx ends, so long copies stop on SIGTERM.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+func fileSHA256(ctx context.Context, path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	n, err := io.Copy(h, ctxReader{ctx, f})
 	if err != nil {
 		return "", 0, err
 	}
@@ -392,14 +525,17 @@ func newestMeta(dir string) *SnapshotMeta {
 // newestValidMeta returns the metadata of the newest snapshot whose contents match its checksum, or nil
 // when there is none. Errors that say nothing about the snapshot itself (e.g. EMFILE) are returned, so
 // they can never weaken the collapse guard.
-func newestValidMeta(dir string) (*SnapshotMeta, error) {
+func newestValidMeta(ctx context.Context, dir string) (*SnapshotMeta, error) {
 	for _, p := range listSnapshots(dir) {
 		m, err := readMeta(p)
 		if err == nil {
 			var sum string
-			if sum, err = gunzipSHA256(p); err == nil && sum == m.SHA256 {
+			if sum, err = gunzipSHA256(ctx, p); err == nil && sum == m.SHA256 {
 				return m, nil
 			}
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		var perr *os.PathError
 		if errors.As(err, &perr) && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.EIO) {
@@ -410,7 +546,7 @@ func newestValidMeta(dir string) (*SnapshotMeta, error) {
 	return nil, nil
 }
 
-func gunzipSHA256(snap string) (string, error) {
+func gunzipSHA256(ctx context.Context, snap string) (string, error) {
 	in, err := os.Open(snap)
 	if err != nil {
 		return "", err
@@ -421,7 +557,7 @@ func gunzipSHA256(snap string) (string, error) {
 		return "", err
 	}
 	h := sha256.New()
-	if _, err := io.Copy(h, gz); err != nil {
+	if _, err := io.Copy(h, ctxReader{ctx, gz}); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
