@@ -373,6 +373,8 @@ func BuildPlanWithOptions(ctx context.Context, cfg *config.Config, st *store.Sto
 
 	var fileHeat, dirHeat map[string]float64
 	var heatSnap *store.HeatSnapshot
+	// clock is what idle age counts from; see mover.idle_source.
+	clock := idleClock{heat: cfg.Mover.IdleSource == config.IdleSourceHeat}
 	if st != nil {
 		var err error
 		heatSnap, err = st.LoadHeatSnapshot(nowUnix, cfg.Heat.HalfLifeHours)
@@ -381,6 +383,7 @@ func BuildPlanWithOptions(ctx context.Context, cfg *config.Config, st *store.Sto
 		}
 		fileHeat = heatSnap.FileHeat
 		dirHeat = heatSnap.DirHeat
+		clock.lastRead = heatSnap.FileLastRead
 	}
 
 	skipExt := make(map[string]bool, len(cfg.Mover.SkipExtensions))
@@ -425,7 +428,7 @@ func BuildPlanWithOptions(ctx context.Context, cfg *config.Config, st *store.Sto
 			snap.ProjectedUsed = usage.UsedBytes
 			snap.DegradedReadOnly = !t.ReadOnly && usage.KernelReadOnly
 
-			groups, fileCount := scanTierRoot(ctx, cfg, t, fileHeat, dirHeat, skipExt, nowUnix)
+			groups, fileCount := scanTierRoot(ctx, cfg, t, fileHeat, dirHeat, clock, skipExt, nowUnix)
 			snap.FileCount = fileCount
 			if t.MinFileSizeParsed > 0 {
 				snap.MinFileSize = &MinFileSizeStats{}
@@ -1111,12 +1114,32 @@ func coldEvictionScore(g *InodeGroup) float64 {
 
 // scanTierRoot walks t's storage root. Once ctx is cancelled it stops walking and returns what it found so far;
 // the caller checks ctx and discards the result.
+// idleClock gives the time a file was last touched, which its idle age counts from (mover.idle_source).
+type idleClock struct {
+	// heat counts from mtime and heatd's last recorded read instead of atime.
+	heat     bool
+	lastRead map[string]int64
+}
+
+func (c idleClock) lastTouch(relSlash string, st *syscall.Stat_t) int64 {
+	last := st.Mtim.Sec
+	if c.heat {
+		if r := c.lastRead[relSlash]; r > last {
+			last = r
+		}
+	} else if st.Atim.Sec > last {
+		last = st.Atim.Sec
+	}
+	return last
+}
+
 func scanTierRoot(
 	ctx context.Context,
 	cfg *config.Config,
 	t config.TierConfig,
 	fileHeat map[string]float64,
 	dirHeat map[string]float64,
+	clock idleClock,
 	skipExt map[string]bool,
 	nowUnix int64,
 ) ([]*InodeGroup, int) {
@@ -1173,10 +1196,7 @@ func scanTierRoot(
 		dHeat := dirHeat[relDir]
 		minR, maxR, ruleName := cfg.AllowedRankRange(relSlash, info.Size())
 
-		lastTouch := st.Mtim.Sec
-		if st.Atim.Sec > lastTouch {
-			lastTouch = st.Atim.Sec
-		}
+		lastTouch := clock.lastTouch(relSlash, st)
 		idleDays := 0.0
 		if nowUnix > lastTouch {
 			idleDays = float64(nowUnix-lastTouch) / 86400.0

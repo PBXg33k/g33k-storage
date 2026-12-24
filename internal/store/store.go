@@ -221,14 +221,18 @@ func (s *Store) RecordReadBatch(events []ReadEvent, nowUnix int64, halfLifeHours
 }
 
 type HeatSnapshot struct {
-	FileHeat    map[string]float64
-	DirHeat     map[string]float64
-	DirCursors  map[string]string
-	DirLatestTs map[string]int64
+	FileHeat map[string]float64
+	// FileLastRead is the last recorded read of every tracked file (updated_unix), however far its score has
+	// decayed. mover.idle_source: heat counts idle age from it.
+	FileLastRead map[string]int64
+	DirHeat      map[string]float64
+	DirCursors   map[string]string
+	DirLatestTs  map[string]int64
 }
 
 func (s *Store) LoadHeatSnapshot(nowUnix int64, halfLifeHours float64) (*HeatSnapshot, error) {
 	fileMap := make(map[string]float64)
+	lastRead := make(map[string]int64)
 	dirCursors := make(map[string]string)
 	dirLatestTs := make(map[string]int64)
 
@@ -244,6 +248,7 @@ func (s *Store) LoadHeatSnapshot(nowUnix int64, halfLifeHours float64) (*HeatSna
 		if err := rows.Scan(&rel, &score, &ts); err != nil {
 			return nil, err
 		}
+		lastRead[rel] = ts
 		d := DecayedScore(score, ts, nowUnix, halfLifeHours)
 		if d >= 0.05 {
 			fileMap[rel] = d
@@ -285,10 +290,11 @@ func (s *Store) LoadHeatSnapshot(nowUnix int64, halfLifeHours float64) (*HeatSna
 		return nil, err
 	}
 	return &HeatSnapshot{
-		FileHeat:    fileMap,
-		DirHeat:     dirMap,
-		DirCursors:  dirCursors,
-		DirLatestTs: dirLatestTs,
+		FileHeat:     fileMap,
+		FileLastRead: lastRead,
+		DirHeat:      dirMap,
+		DirCursors:   dirCursors,
+		DirLatestTs:  dirLatestTs,
 	}, nil
 }
 

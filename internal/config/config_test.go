@@ -555,3 +555,27 @@ func TestMaxRunDuration(t *testing.T) {
 		}
 	}
 }
+
+func TestIdleSource(t *testing.T) {
+	parse := func(mover string) (*config.Config, error) {
+		return config.Parse([]byte("tiers:\n  - {id: hot, rank: 0, mount_point: /a, fs_type: btrfs, high_watermark_pct: 90, low_watermark_pct: 80}\n" + mover))
+	}
+	for in, want := range map[string]string{
+		"":                              config.IdleSourceAtime,
+		"mover: {idle_source: atime}\n": config.IdleSourceAtime,
+		"mover: {idle_source: heat}\n":  config.IdleSourceHeat,
+		"mover: {idle_source: Heat}\n":  config.IdleSourceHeat,
+	} {
+		cfg, err := parse(in)
+		if err != nil {
+			t.Errorf("%q: %v", in, err)
+			continue
+		}
+		if got := cfg.Mover.IdleSource; got != want {
+			t.Errorf("%q: IdleSource = %q, want %q", in, got, want)
+		}
+	}
+	if _, err := parse("mover: {idle_source: mtime}\n"); err == nil {
+		t.Error("idle_source mtime: want an error")
+	}
+}
