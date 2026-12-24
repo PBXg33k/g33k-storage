@@ -579,3 +579,34 @@ func TestIdleSource(t *testing.T) {
 		t.Error("idle_source mtime: want an error")
 	}
 }
+
+func TestWalkConcurrency(t *testing.T) {
+	for _, tc := range []struct {
+		fsType string
+		set    int
+		want   int
+		ok     bool
+	}{
+		{"btrfs", 0, 1, true},
+		{"nfs", 0, 16, true},
+		{"juicefs", 0, 8, true},
+		{"btrfs", 4, 4, true},
+		{"nfs", 1, 1, true},
+		{"btrfs", -1, 0, false},
+		{"btrfs", config.MaxWalkConcurrency + 1, 0, false},
+	} {
+		tier := config.TierConfig{ID: "a", MountPoint: "/mnt/a", FSType: tc.fsType, HighWatermarkPct: 90, LowWatermarkPct: 80,
+			WalkConcurrency: tc.set}
+		c := &config.Config{MergedMount: "/mnt/storage", Tiers: []config.TierConfig{tier}}
+		err := c.NormalizeAndValidate()
+		if tc.ok && err != nil && strings.Contains(err.Error(), "walk_concurrency") || !tc.ok && (err == nil || !strings.Contains(err.Error(), "walk_concurrency")) {
+			t.Errorf("%+v: err=%v", tc, err)
+			continue
+		}
+		if tc.ok {
+			if got := tier.EffectiveWalkConcurrency(); got != tc.want {
+				t.Errorf("%+v: effective %d", tc, got)
+			}
+		}
+	}
+}

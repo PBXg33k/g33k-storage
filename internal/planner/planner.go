@@ -3,16 +3,13 @@ package planner
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"math"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/PBXg33k/g33k-storage/internal/btrfs"
@@ -79,6 +76,9 @@ type TierSnapshot struct {
 	FilteredOut      bool              `json:"filtered_out,omitempty"`
 	TargetExcluded   bool              `json:"target_excluded,omitempty"`
 	MinFileSize      *MinFileSizeStats `json:"min_file_size_stats,omitempty"` // nil when the tier has no min_file_size
+	// TempFiles are the mover temp files (TempFilePrefix) the scan saw, so the mover can remove stale ones
+	// without walking the tier again.
+	TempFiles []TempFile `json:"temp_files,omitempty"`
 }
 
 // MinFileSizeStats counts files (hardlink groups count once) affected by a tier's min_file_size.
@@ -428,8 +428,10 @@ func BuildPlanWithOptions(ctx context.Context, cfg *config.Config, st *store.Sto
 			snap.ProjectedUsed = usage.UsedBytes
 			snap.DegradedReadOnly = !t.ReadOnly && usage.KernelReadOnly
 
-			groups, fileCount := scanTierRoot(ctx, cfg, t, fileHeat, dirHeat, clock, skipExt, nowUnix)
-			snap.FileCount = fileCount
+			scan := scanTier(ctx, cfg, t, fileHeat, dirHeat, clock, skipExt, nowUnix)
+			groups := scan.groups
+			snap.FileCount = scan.fileCount
+			snap.TempFiles = scan.tempFiles
 			if t.MinFileSizeParsed > 0 {
 				snap.MinFileSize = &MinFileSizeStats{}
 				for _, g := range groups {
@@ -1112,8 +1114,6 @@ func coldEvictionScore(g *InodeGroup) float64 {
 	return (effectiveIdle * sizeFactor) / (1.0 + 4.0*g.HeatScore + 0.5*g.DirHeat)
 }
 
-// scanTierRoot walks t's storage root. Once ctx is cancelled it stops walking and returns what it found so far;
-// the caller checks ctx and discards the result.
 // idleClock gives the time a file was last touched, which its idle age counts from (mover.idle_source).
 type idleClock struct {
 	// heat counts from mtime and heatd's last recorded read instead of atime.
@@ -1121,136 +1121,14 @@ type idleClock struct {
 	lastRead map[string]int64
 }
 
-func (c idleClock) lastTouch(relSlash string, st *syscall.Stat_t) int64 {
-	last := st.Mtim.Sec
+func (c idleClock) lastTouch(relSlash string, mtimeSec, atimeSec int64) int64 {
+	last := mtimeSec
 	if c.heat {
 		if r := c.lastRead[relSlash]; r > last {
 			last = r
 		}
-	} else if st.Atim.Sec > last {
-		last = st.Atim.Sec
+	} else if atimeSec > last {
+		last = atimeSec
 	}
 	return last
-}
-
-func scanTierRoot(
-	ctx context.Context,
-	cfg *config.Config,
-	t config.TierConfig,
-	fileHeat map[string]float64,
-	dirHeat map[string]float64,
-	clock idleClock,
-	skipExt map[string]bool,
-	nowUnix int64,
-) ([]*InodeGroup, int) {
-	if _, err := os.Stat(t.StorageRoot); err != nil {
-		return nil, 0
-	}
-
-	byIno := make(map[uint64]*InodeGroup)
-	var ordered []*InodeGroup
-	fileCount := 0
-
-	_ = filepath.WalkDir(t.StorageRoot, func(path string, d fs.DirEntry, err error) error {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
-		}
-		if err != nil {
-			return nil
-		}
-		name := d.Name()
-		if d.IsDir() {
-			if name == ".beeshome" || name == ".trash" || strings.HasPrefix(name, ".Trash-") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		if strings.HasPrefix(name, ".g33k-tmp-") || strings.HasPrefix(name, ".") {
-			return nil
-		}
-		if skipExt[strings.ToLower(filepath.Ext(name))] {
-			return nil
-		}
-
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			return nil
-		}
-
-		rel, err := filepath.Rel(t.StorageRoot, path)
-		if err != nil {
-			return nil
-		}
-		relSlash := filepath.ToSlash(rel)
-		relDir := filepath.ToSlash(filepath.Dir(relSlash))
-		fileCount++
-
-		fHeat := fileHeat[relSlash]
-		dHeat := dirHeat[relDir]
-		minR, maxR, ruleName := cfg.AllowedRankRange(relSlash, info.Size())
-
-		lastTouch := clock.lastTouch(relSlash, st)
-		idleDays := 0.0
-		if nowUnix > lastTouch {
-			idleDays = float64(nowUnix-lastTouch) / 86400.0
-		}
-
-		if existing, found := byIno[st.Ino]; found && st.Ino != 0 {
-			existing.RelPaths = append(existing.RelPaths, relSlash)
-			if fHeat > existing.HeatScore {
-				existing.HeatScore = fHeat
-			}
-			if dHeat > existing.DirHeat {
-				existing.DirHeat = dHeat
-			}
-			if idleDays < existing.IdleDays {
-				existing.IdleDays = idleDays
-			}
-			if minR > existing.MinRank {
-				existing.MinRank = minR
-			}
-			if maxR < existing.MaxRank {
-				existing.MaxRank = maxR
-				existing.MatchedRule = ruleName
-			}
-			return nil
-		}
-
-		grp := &InodeGroup{
-			TierID:      t.ID,
-			TierRank:    t.Rank,
-			Dev:         st.Dev,
-			Ino:         st.Ino,
-			Nlink:       st.Nlink,
-			Size:        info.Size(),
-			AtimeSec:    st.Atim.Sec,
-			AtimeNsec:   st.Atim.Nsec,
-			MtimeSec:    st.Mtim.Sec,
-			MtimeNsec:   st.Mtim.Nsec,
-			Mode:        uint32(info.Mode().Perm()),
-			Uid:         st.Uid,
-			Gid:         st.Gid,
-			RelPaths:    []string{relSlash},
-			HeatScore:   fHeat,
-			DirHeat:     dHeat,
-			IdleDays:    idleDays,
-			MinRank:     minR,
-			MaxRank:     maxR,
-			MatchedRule: ruleName,
-		}
-		if st.Ino != 0 {
-			byIno[st.Ino] = grp
-		}
-		ordered = append(ordered, grp)
-		return nil
-	})
-
-	return ordered, fileCount
 }
