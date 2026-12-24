@@ -261,6 +261,9 @@ mover:
     1: 30     # Tier 1 (SATA SSD) -> Tier 2 (USB SSD) after >=30d idle
     2: 90     # Tier 2 (USB SSD) -> Tier 3 (iSCSI HDD) after >=90d idle
     3: 180    # Tier 3 (iSCSI HDD) -> Tier 4 (JuiceFS S3) after >=180d idle
+  # idle_source: atime # What idle age counts from: atime (default; the later of atime and mtime, so any read counts,
+  #                    # scanners and hashing jobs included) or heat (the later of mtime and the last read heatd
+  #                    # recorded, which leaves out heat.ignore_comms and heat.ignore_cgroup_substrings)
   max_bytes_per_run: 500GiB
   max_recall_files_per_run: 20000 # Default; caps recall_small_files moves per run across all tiers
   max_concurrent_moves: 0 # 0 = auto parallel moves across io_groups (including max_concurrent_reads fan-out); 1 = strictly sequential

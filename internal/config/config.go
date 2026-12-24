@@ -199,6 +199,12 @@ type HeatConfig struct {
 	IgnoreCgroupSubstrings  []string `yaml:"ignore_cgroup_substrings"`
 }
 
+// mover.idle_source values.
+const (
+	IdleSourceAtime = "atime"
+	IdleSourceHeat  = "heat"
+)
+
 type MoverConfig struct {
 	MinFileAgeMinutes   int             `yaml:"min_file_age_minutes"`
 	MinDemoteIdleDays   map[int]float64 `yaml:"min_demote_idle_days"`
@@ -225,6 +231,13 @@ type MoverConfig struct {
 	// reached the run starts no more moves, finishes the ones in progress and ends with status time_limit, so the
 	// next run plans again with fresh usage, heat and deletions. Empty or "0" means no limit.
 	MaxRunDuration string `yaml:"max_run_duration,omitempty"`
+	// IdleSource is what a file's idle age (min_demote_idle_days) counts from:
+	//   - "atime" (default): the later of atime and mtime. Any read moves atime (on relatime mounts at most once a
+	//     day), including scanners, hashing and sorting jobs, so one bulk read keeps a whole tier from demoting.
+	//   - "heat": the later of mtime and the last read heatd recorded for any of the file's names. heatd leaves out
+	//     heat.ignore_comms and heat.ignore_cgroup_substrings, so only real reads count. Reads made while heatd was
+	//     not running are not seen.
+	IdleSource string `yaml:"idle_source,omitempty"`
 
 	MaxBytesPerRunParsed uint64        `yaml:"-"`
 	MaxRunDurationParsed time.Duration `yaml:"-"`
@@ -545,6 +558,13 @@ func (c *Config) NormalizeAndValidate() error {
 			return fmt.Errorf("invalid mover.max_run_duration %q (a duration such as 4h or 90m; empty or 0 for no limit)", c.Mover.MaxRunDuration)
 		}
 		c.Mover.MaxRunDurationParsed = d
+	}
+	switch c.Mover.IdleSource = strings.ToLower(strings.TrimSpace(c.Mover.IdleSource)); c.Mover.IdleSource {
+	case "":
+		c.Mover.IdleSource = IdleSourceAtime
+	case IdleSourceAtime, IdleSourceHeat:
+	default:
+		return fmt.Errorf("invalid mover.idle_source %q (atime or heat)", c.Mover.IdleSource)
 	}
 	for i, ext := range c.Mover.SkipExtensions {
 		c.Mover.SkipExtensions[i] = strings.ToLower(ext)

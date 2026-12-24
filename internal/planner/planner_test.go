@@ -79,6 +79,15 @@ func (e *env) file(tier, rel string, size int64, idleDays int) string {
 }
 
 func (e *env) heat(rel string, score int64) {
+	e.openStore()
+	if err := e.st.RecordReadBatch([]store.ReadEvent{
+		{TierID: "x", RelPath: rel, RelDir: filepath.Dir(rel), Count: score},
+	}, time.Now().Unix(), 168); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) openStore() {
 	if e.st == nil {
 		st, err := store.Open(e.cfg.DatabasePath)
 		if err != nil {
@@ -86,11 +95,6 @@ func (e *env) heat(rel string, score int64) {
 		}
 		e.t.Cleanup(func() { _ = st.Close() })
 		e.st = st
-	}
-	if err := e.st.RecordReadBatch([]store.ReadEvent{
-		{TierID: "x", RelPath: rel, RelDir: filepath.Dir(rel), Count: score},
-	}, time.Now().Unix(), 168); err != nil {
-		e.t.Fatal(err)
 	}
 }
 
@@ -770,4 +774,76 @@ func TestBuildPlanCancelled(t *testing.T) {
 			t.Fatalf("plan=%v err=%v", p, err)
 		}
 	})
+}
+
+// touch sets a file's atime and mtime to the given ages in days.
+func touch(t *testing.T, p string, atimeDays, mtimeDays int) {
+	t.Helper()
+	ago := func(d int) time.Time { return time.Now().Add(-time.Duration(d) * 24 * time.Hour) }
+	if err := os.Chtimes(p, ago(atimeDays), ago(mtimeDays)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// readAt records reads of rel in the heat store as if heatd saw them daysAgo.
+func (e *env) readAt(rel string, count int64, daysAgo int) {
+	e.openStore()
+	ts := time.Now().Add(-time.Duration(daysAgo) * 24 * time.Hour).Unix()
+	if err := e.st.RecordReadBatch([]store.ReadEvent{
+		{TierID: "x", RelPath: rel, RelDir: filepath.Dir(rel), Count: count},
+	}, ts, 168); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestIdleSourceAtimeCountsAnyRead(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Mover.ProactiveDrain = true
+	e.smallTier("t1", 1, 60)
+	e.smallTier("t2", 2, 10)
+	touch(t, e.file("t1", "scanned", 5*kib, 0), 1, 400) // read by a scanner yesterday, unchanged for 400 days
+	wantMoves(t, e.plan())
+}
+
+func TestIdleSourceHeatIgnoresAtime(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Mover.ProactiveDrain = true
+	e.cfg.Mover.IdleSource = "heat"
+	e.smallTier("t1", 1, 60)
+	e.smallTier("t2", 2, 10)
+	touch(t, e.file("t1", "scanned", 5*kib, 0), 1, 400)
+	touch(t, e.file("t1", "edited", 5*kib, 0), 400, 2) // mtime still counts: changed 2 days ago
+	wantMoves(t, e.plan(), "demote scanned t1->t2")
+}
+
+func TestIdleSourceHeatCountsRecordedReads(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Mover.ProactiveDrain = true
+	e.cfg.Mover.IdleSource = "heat"
+	e.smallTier("t1", 1, 70)
+	e.smallTier("t2", 2, 10)
+	e.file("t1", "read-recently", 5*kib, 400)
+	e.readAt("read-recently", 1, 2) // a real read 2 days ago: below min_demote_idle_days 7, heat below threshold
+	e.file("t1", "read-long-ago", 5*kib, 400)
+	e.readAt("read-long-ago", 1, 60) // decayed far below the heat snapshot's score cut-off, still counts as read
+	e.file("t1", "never-read", 5*kib, 400)
+	wantMoves(t, e.plan(), "demote never-read t1->t2", "demote read-long-ago t1->t2")
+}
+
+func TestIdleSourceHeatHardlinkReadByAnyName(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Mover.ProactiveDrain = true
+	e.cfg.Mover.IdleSource = "heat"
+	e.smallTier("t1", 1, 60)
+	e.smallTier("t2", 2, 10)
+	p := e.file("t1", "a/name1", 5*kib, 400)
+	if err := os.MkdirAll(filepath.Join(filepath.Dir(p), "..", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(p, filepath.Join(filepath.Dir(p), "..", "b", "name2")); err != nil {
+		t.Fatal(err)
+	}
+	wantMoves(t, e.plan(), "demote a/name1 t1->t2")
+	e.readAt("b/name2", 1, 1) // read yesterday through the other name
+	wantMoves(t, e.plan())
 }
