@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"math"
@@ -112,7 +113,7 @@ CREATE TABLE IF NOT EXISTS move_history (
 
 // QuickCheck reports structural corruption. It is cheap enough to run at daemon/mover startup.
 func (s *Store) QuickCheck() error {
-	return checkPragma(s.db, "quick_check(3)")
+	return checkPragma(context.Background(), s.db, "quick_check(3)")
 }
 
 func (s *Store) Close() error {
