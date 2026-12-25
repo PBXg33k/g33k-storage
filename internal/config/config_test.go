@@ -610,3 +610,17 @@ func TestWalkConcurrency(t *testing.T) {
 		}
 	}
 }
+
+func TestIOGroupFullDuplexNeedsEveryTier(t *testing.T) {
+	c := &config.Config{Tiers: []config.TierConfig{
+		{ID: "juicefs-media", IOGroup: "juicefs", FullDuplex: true},
+		{ID: "juicefs-mega", IOGroup: "juicefs", FullDuplex: true},
+		{ID: "s3-a", IOGroup: "s3", FullDuplex: true},
+		{ID: "s3-b", IOGroup: "s3"},
+		{ID: "nvme"},
+	}}
+	got := c.IOGroupFullDuplex()
+	if !got["juicefs"] || got["s3"] || got["nvme"] {
+		t.Fatalf("want juicefs duplex only (s3 has a tier without full_duplex), got %v", got)
+	}
+}

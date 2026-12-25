@@ -2108,3 +2108,60 @@ func TestNFSDestinationReadBackSwitch(t *testing.T) {
 		t.Fatalf("the source digest must still be recorded, got hashes=%d err=%v", hashes, err)
 	}
 }
+
+func TestFullDuplexIOGroupReadsAndWritesAtOnce(t *testing.T) {
+	run := func(t *testing.T, duplex bool) (overlapped bool, sum *mover.Summary) {
+		cfg, st, _ := makeTestTierEnv(t, []config.TierConfig{
+			{ID: "nvme", Rank: 0},
+			{ID: "nfs-ds1813", Rank: 3},
+			{ID: "iscsi-ds414", Rank: 3},
+			{ID: "juicefs-media", Rank: 4, IOGroup: "juicefs", FullDuplex: duplex},
+			{ID: "juicefs-mega", Rank: 4, IOGroup: "juicefs", FullDuplex: duplex},
+		})
+		cfg.Mover.MaxConcurrentMoves = 4
+
+		// A promote reads the juicefs group while a demote from another source writes into it.
+		promote := writeTestMoveOp(t, cfg, planner.ActionPromote, "juicefs-media", "nfs-ds1813", "s3/up.mkv", 64, false)
+		demote := writeTestMoveOp(t, cfg, planner.ActionDemote, "iscsi-ds414", "juicefs-mega", "s3/down.mkv", 64, false)
+
+		var active atomic.Int32
+		var sawBoth atomic.Bool
+		both := make(chan struct{})
+		var err error
+		sum, err = mover.ExecuteWithOptions(context.Background(), cfg, st, &planner.Plan{Moves: []planner.MoveOp{promote, demote}}, mover.Options{
+			BeforeMove: func(ctx context.Context, op planner.MoveOp) {
+				defer active.Add(-1)
+				if active.Add(1) == 2 {
+					sawBoth.Store(true)
+					close(both)
+				}
+				// Hold the move open long enough for the other to start if the group lets it.
+				select {
+				case <-both:
+				case <-time.After(200 * time.Millisecond):
+				}
+			},
+		})
+		overlapped = sawBoth.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.Succeeded != 2 || sum.Failed != 0 {
+			t.Fatalf("want 2 moved, got %+v", sum)
+		}
+		return overlapped, sum
+	}
+
+	t.Run("full_duplex group takes a reader and a writer at once", func(t *testing.T) {
+		overlapped, sum := run(t, true)
+		if !overlapped || sum.PeakConcurrency != 2 {
+			t.Fatalf("want the promote and the demote to overlap, got overlapped=%v summary=%+v", overlapped, sum)
+		}
+	})
+	t.Run("default group keeps readers and writers apart", func(t *testing.T) {
+		overlapped, sum := run(t, false)
+		if overlapped || sum.PeakConcurrency != 1 {
+			t.Fatalf("want the promote and the demote serialized, got overlapped=%v summary=%+v", overlapped, sum)
+		}
+	})
+}

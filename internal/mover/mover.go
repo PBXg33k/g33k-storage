@@ -369,8 +369,9 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 	inFlight := make(map[int]inFlightMove, maxWorkers)
 
 	// groupLock is an io_group's reader/writer state. A move between two groups reads one and writes the other:
-	// a group takes up to max_concurrent_reads readers or up to max_concurrent_writes writers, never both. A
-	// move within one group holds it exclusively.
+	// a group takes up to max_concurrent_reads readers or up to max_concurrent_writes writers, never both, unless
+	// it is full_duplex: then it takes both at once, each up to its own limit. A move within one group holds it
+	// exclusively.
 	type groupLock struct {
 		readers   int
 		writers   int
@@ -390,10 +391,11 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 		}
 		return 1
 	}
+	groupDuplex := cfg.IOGroupFullDuplex()
 	groupState := make(map[string]groupLock, len(cfg.Tiers))
 	canReadGroup := func(group string) bool {
 		st := groupState[group]
-		return !st.exclusive && st.writers == 0 && st.readers < maxReadsOf(group)
+		return !st.exclusive && (st.writers == 0 || groupDuplex[group]) && st.readers < maxReadsOf(group)
 	}
 	canAcquireGroups := func(srcGroup, dstGroup string) bool {
 		stSrc := groupState[srcGroup]
@@ -404,7 +406,7 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 			return false
 		}
 		stDst := groupState[dstGroup]
-		return !stDst.exclusive && stDst.readers == 0 && stDst.writers < maxWritesOf(dstGroup)
+		return !stDst.exclusive && (stDst.readers == 0 || groupDuplex[dstGroup]) && stDst.writers < maxWritesOf(dstGroup)
 	}
 	storeGroup := func(group string, st groupLock) {
 		if !st.exclusive && st.readers == 0 && st.writers == 0 {
@@ -737,7 +739,8 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 	// an earlier-planned move that is otherwise ready to write into targetGroup once active readers finish.
 	var hasReadyEarlierWriter func(candidateIdx int, targetGroup string) bool
 	hasReadyEarlierWriter = func(candidateIdx int, targetGroup string) bool {
-		if groupState[targetGroup].readers == 0 {
+		// In a full_duplex group readers never hold up a writer, so there is nothing to fence.
+		if groupState[targetGroup].readers == 0 || groupDuplex[targetGroup] {
 			return false
 		}
 		for _, q := range queues {
