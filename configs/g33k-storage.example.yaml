@@ -77,6 +77,9 @@ tiers:
     min_unallocated_pct: 5.0
     # max_concurrent_writes: 1 # optional: parallel moves writing into this tier (default 1 = exclusive). Raise it
     #                          # (e.g. 4) for a destination limited by per-file latency, such as an NFS tier.
+    # walk_concurrency: 0 # optional: directories the planner reads at once while scanning this tier. 0 (default)
+    #                     # = 16 for fs_type nfs, 8 for juicefs, 1 (sequential) otherwise. A network walk waits on
+    #                     # round trips per directory, so it shortens almost in proportion; raise it for iSCSI too.
 
   # Tier 2: External USB 3.2 SSD Btrfs pool (optional at boot; attached live by g33k-mergerfs-sync)
   - id: usb-ssd

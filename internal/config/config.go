@@ -102,6 +102,10 @@ type TierConfig struct {
 	// per-file latency (network round trips, fsync on the server) rather than bandwidth limits the mover, such
 	// as an NFS tier.
 	MaxConcurrentWrites int `yaml:"max_concurrent_writes,omitempty"`
+	// WalkConcurrency is how many directories the planner reads at once while scanning this tier. 0 (default)
+	// picks DefaultWalkConcurrency for the tier's fs_type. A walk over NFS or JuiceFS waits on a round trip per
+	// directory, so reading several directories in parallel shortens it nearly in proportion.
+	WalkConcurrency int `yaml:"walk_concurrency,omitempty"`
 
 	MinFreeBytesParsed uint64        `yaml:"-"`
 	MinFileSizeParsed  int64         `yaml:"-"`
@@ -139,6 +143,29 @@ func (t TierConfig) EffectiveMaxConcurrentWrites() int {
 		return t.MaxConcurrentWrites
 	}
 	return 1
+}
+
+// MaxWalkConcurrency bounds walk_concurrency.
+const MaxWalkConcurrency = 256
+
+// DefaultWalkConcurrency returns the walk_concurrency used when a tier leaves it unset: 16 for NFS, 8 for JuiceFS
+// (both latency-bound, one round trip per directory) and 1 (a plain sequential walk) for local file systems.
+func DefaultWalkConcurrency(fsType string) int {
+	switch fsType {
+	case "nfs", "nfs4":
+		return 16
+	case "juicefs":
+		return 8
+	}
+	return 1
+}
+
+// EffectiveWalkConcurrency returns how many directories the planner reads at once on this tier (at least 1).
+func (t TierConfig) EffectiveWalkConcurrency() int {
+	if t.WalkConcurrency > 0 {
+		return t.WalkConcurrency
+	}
+	return DefaultWalkConcurrency(t.FSType)
 }
 
 // EffectiveMaxConcurrentReads returns the read fan-out limit for this tier (at least 1).
@@ -431,6 +458,9 @@ func (c *Config) NormalizeAndValidate() error {
 		}
 		if t.MaxConcurrentWrites < 0 {
 			return fmt.Errorf("tier %s invalid max_concurrent_writes %d (must be >= 0)", t.ID, t.MaxConcurrentWrites)
+		}
+		if t.WalkConcurrency < 0 || t.WalkConcurrency > MaxWalkConcurrency {
+			return fmt.Errorf("tier %s invalid walk_concurrency %d (must be 0..%d)", t.ID, t.WalkConcurrency, MaxWalkConcurrency)
 		}
 		if t.IsNetwork() {
 			if t.MinUnallocatedPct > 0 || t.BeesUnit != "" {

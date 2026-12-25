@@ -193,7 +193,7 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 	}
 
 	if !dryRun {
-		sweepStaleTempFiles(cfg, targetExcludedTier)
+		sweepStaleTempFiles(plan, targetExcludedTier)
 	}
 
 	openSet := scanOpenInodes()
@@ -1312,27 +1312,33 @@ func acquireLock(lockPath string) (*os.File, error) {
 	return f, nil
 }
 
-func sweepStaleTempFiles(cfg *config.Config, skipTiers map[string]bool) {
-	cutoff := time.Now().Add(-30 * time.Minute)
-	for _, t := range cfg.Tiers {
-		if t.ReadOnly || skipTiers[t.ID] {
+// staleTempAge is how old a mover temp file must be before a later run removes it as left over from a run that
+// did not finish (a running move rewrites its temp file continuously).
+const staleTempAge = 30 * time.Minute
+
+// sweepStaleTempFiles removes the stale temp files the plan's scan found on the writable tiers of this run. It
+// works from the plan's list instead of walking every tier again.
+func sweepStaleTempFiles(plan *planner.Plan, skipTiers map[string]bool) {
+	cutoff := time.Now().Add(-staleTempAge)
+	for _, s := range plan.Tiers {
+		t := s.Tier
+		if len(s.TempFiles) == 0 || t.ReadOnly || skipTiers[t.ID] {
 			continue
 		}
 		if err := tiercheck.Verify(t); err != nil {
 			continue
 		}
-		_ = filepath.WalkDir(t.StorageRoot, func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
+		for _, tf := range s.TempFiles {
+			// Look again: the file may have gone or changed since the plan's scan.
+			info, err := os.Lstat(tf.Path)
+			if err != nil || !info.Mode().IsRegular() || !strings.HasPrefix(info.Name(), planner.TempFilePrefix) {
+				continue
 			}
-			if strings.HasPrefix(d.Name(), ".g33k-tmp-") {
-				if info, ierr := d.Info(); ierr == nil && info.ModTime().Before(cutoff) {
-					log.Printf("[mover] sweeping stale temp file %s", path)
-					_ = os.Remove(path)
-				}
+			if info.ModTime().Before(cutoff) {
+				log.Printf("[mover] sweeping stale temp file %s", tf.Path)
+				_ = os.Remove(tf.Path)
 			}
-			return nil
-		})
+		}
 	}
 }
 
