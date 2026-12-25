@@ -102,6 +102,11 @@ type TierConfig struct {
 	// per-file latency (network round trips, fsync on the server) rather than bandwidth limits the mover, such
 	// as an NFS tier.
 	MaxConcurrentWrites int `yaml:"max_concurrent_writes,omitempty"`
+	// FullDuplex lets this tier's io_group serve reads and writes at the same time (up to max_concurrent_reads
+	// readers and max_concurrent_writes writers), for a backend whose reads and writes don't compete, such as S3
+	// over a symmetric WAN link. Off (default), a group has readers or writers, never both, which suits disks
+	// where mixed traffic means seeking. It applies only if every tier in the io_group sets it.
+	FullDuplex bool `yaml:"full_duplex,omitempty"`
 	// WalkConcurrency is how many directories the planner reads at once while scanning this tier. 0 (default)
 	// picks DefaultWalkConcurrency for the tier's fs_type. A walk over NFS or JuiceFS waits on a round trip per
 	// directory, so reading several directories in parallel shortens it nearly in proportion.
@@ -613,6 +618,18 @@ func (c *Config) IOGroupMaxConcurrentReads() map[string]int {
 // max_concurrent_writes across the group's tiers.
 func (c *Config) IOGroupMaxConcurrentWrites() map[string]int {
 	return c.ioGroupLimits(TierConfig.EffectiveMaxConcurrentWrites)
+}
+
+// IOGroupFullDuplex returns, for each io_group, whether every tier in it sets full_duplex.
+func (c *Config) IOGroupFullDuplex() map[string]bool {
+	duplex := make(map[string]bool, len(c.Tiers))
+	for _, t := range c.Tiers {
+		g := t.EffectiveIOGroup()
+		if cur, ok := duplex[g]; !ok || cur {
+			duplex[g] = t.FullDuplex
+		}
+	}
+	return duplex
 }
 
 func (c *Config) ioGroupLimits(limitOf func(TierConfig) int) map[string]int {

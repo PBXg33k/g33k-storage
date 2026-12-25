@@ -126,6 +126,9 @@ tiers:
     storage_root: /mnt/juicefs/s3-archive/storage
     fs_type: juicefs
     io_group: juicefs # optional: serialize moves across tiers that share a WAN S3 bucket / cache / NIC
+    # full_duplex: false # optional: let the io_group read and write at once (each up to its max_concurrent_*), e.g. S3
+    #                    # over a symmetric WAN link. Default: readers or writers, never both. Every tier in the group
+    #                    # must set it.
     read_only: false
     optional: true
     require_mount_point: true
