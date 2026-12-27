@@ -208,6 +208,7 @@ func (r *moverRun) end(code int, err error) {
 	if s := r.sum; s != nil {
 		ev.Attempted, ev.Succeeded, ev.Failed = s.Attempted, s.Succeeded, s.Failed
 		ev.SkippedOpen, ev.SkippedOther, ev.BytesMoved = s.SkippedOpen, s.SkippedOther, s.BytesMoved
+		ev.SkippedStale = s.SkippedStale
 		ev.PeakConcurrency = s.PeakConcurrency
 		if s.Failed > 0 {
 			ev.Status = events.StatusPartial

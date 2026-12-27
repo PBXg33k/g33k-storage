@@ -56,7 +56,7 @@ func TestMoveInodeGroupReportsProgress(t *testing.T) {
 			FSType: "ext4", RequireMountPoint: &no}
 	}
 	src, dst := mk("src", 0), mk("dst", 1)
-	cfg := &config.Config{Mover: config.MoverConfig{VerifyBlake3: true}}
+	cfg := &config.Config{Tiers: []config.TierConfig{src, dst}, Mover: config.MoverConfig{VerifyBlake3: true}}
 	op := func(rel string, size int) planner.MoveOp {
 		p := filepath.Join(src.StorageRoot, rel)
 		if err := os.WriteFile(p, []byte(strings.Repeat("x", size)), 0o644); err != nil {
@@ -76,19 +76,19 @@ func TestMoveInodeGroupReportsProgress(t *testing.T) {
 	buf := make([]byte, 16)
 
 	ok := &moveProgress{}
-	if _, err := moveInodeGroup(t.Context(), cfg, src, dst, op("a.bin", 100), buf, noVerify, ok); err != nil {
+	if _, err := moveInodeGroup(t.Context(), cfg, nil, src, dst, op("a.bin", 100), buf, noVerify, ok); err != nil {
 		t.Fatal(err)
 	}
 	if ok.written.Load() != 100 || !ok.removingSource.Load() {
 		t.Fatalf("after a move: written=%d removingSource=%v", ok.written.Load(), ok.removingSource.Load())
 	}
 
-	// A failed move (the source changed while copying) removes its temp file and reports nothing written.
+	// A move whose source changed since the plan is refused before any copy and reports nothing written.
 	bad := op("b.bin", 100)
 	bad.Group.MtimeSec--
 	failed := &moveProgress{}
-	if _, err := moveInodeGroup(t.Context(), cfg, src, dst, bad, buf, noVerify, failed); err == nil {
-		t.Fatal("expected an error")
+	if _, err := moveInodeGroup(t.Context(), cfg, nil, src, dst, bad, buf, noVerify, failed); !isStale(err) {
+		t.Fatalf("want a stale source error, got %v", err)
 	}
 	if failed.written.Load() != 0 || failed.removingSource.Load() {
 		t.Fatalf("after a failed move: written=%d removingSource=%v", failed.written.Load(), failed.removingSource.Load())

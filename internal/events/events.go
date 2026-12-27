@@ -128,6 +128,7 @@ const (
 	SkipTierUnavailable = "tier_unavailable"
 	SkipStopped         = "stopped"  // copy aborted by SIGTERM or SIGINT
 	SkipNoSpace         = "no_space" // destination headroom was not freed because an earlier drain move failed or was skipped
+	SkipStale           = "stale"    // the source changed since the plan (gone, modified, new hardlink, read, rule); see mover.StaleSourceError
 )
 
 type MoveSkipped struct {
@@ -157,6 +158,7 @@ type RunEnd struct {
 	Succeeded       int    `json:"succeeded"`
 	SkippedOpen     int    `json:"skipped_open"`
 	SkippedOther    int    `json:"skipped_other"`
+	SkippedStale    int    `json:"skipped_stale,omitempty"` // of SkippedOther: the source changed since the plan
 	Failed          int    `json:"failed"`
 	BytesMoved      uint64 `json:"bytes_moved"`
 	PeakConcurrency int    `json:"peak_concurrency,omitempty"`

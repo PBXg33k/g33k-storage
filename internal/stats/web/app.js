@@ -446,7 +446,7 @@ function pick(src, dst) {
 }
 
 // ---- events
-const SKIPS = { open: 'in use', tier_unavailable: 'tier unavailable', stopped: 'stopped', no_space: 'not enough space' };
+const SKIPS = { open: 'in use', tier_unavailable: 'tier unavailable', stopped: 'stopped', no_space: 'not enough space', stale: 'changed since plan' };
 function moveItem(m) {
   const path = m.paths[0] ?? '', cut = path.lastIndexOf('/') + 1;
   const result = m.outcome === 'failed' ? badge('critical', '×', 'Failed') : m.outcome === 'skipped' ? badge('warning', '!', `Skipped: ${SKIPS[m.skip] || m.skip}`) : badge('', ARROWS[m.direction], DIRS[m.direction]);
