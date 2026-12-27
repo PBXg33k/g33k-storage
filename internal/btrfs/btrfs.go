@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"golang.org/x/sys/unix"
@@ -28,6 +29,9 @@ type Usage struct {
 	SlackBytes       uint64
 	HasBtrfsDetail   bool
 	KernelReadOnly   bool
+	// DetailTimedOut means `btrfs filesystem usage` did not finish within the detail limit, so only the statfs
+	// figures are set (HasBtrfsDetail is false).
+	DetailTimedOut bool
 	// MetadataProfile is the metadata block group profile (e.g. "RAID1C3", "DUP"), "" when unknown.
 	MetadataProfile string
 	// DeviceUnallocated maps each device path to its unallocated bytes. btrfs-progs prints it only when run as
@@ -145,6 +149,13 @@ func InspectMount(mountPoint string, fsType string) (Usage, error) {
 // mounted filesystem when requireMountPoint is true (preventing an unmounted /mnt/* directory
 // on a Btrfs rootfs from impersonating the tier).
 func InspectTierMount(mountPoint string, fsType string, requireMountPoint bool) (Usage, error) {
+	return InspectTierMountWithin(mountPoint, fsType, requireMountPoint, 0)
+}
+
+// InspectTierMountWithin is like InspectTierMount, but gives up on the Btrfs detail after detailTimeout (0: no
+// limit) and returns the statfs figures with DetailTimedOut set. On a busy device the detail can take much longer
+// than statfs: it reads the chunk tree, which may not be cached.
+func InspectTierMountWithin(mountPoint string, fsType string, requireMountPoint bool, detailTimeout time.Duration) (Usage, error) {
 	if requireMountPoint {
 		if err := VerifyMountPoint(mountPoint); err != nil {
 			return Usage{}, err
@@ -174,14 +185,45 @@ func InspectTierMount(mountPoint string, fsType string, requireMountPoint bool) 
 		return u, nil
 	}
 
-	cmd := exec.Command("btrfs", "filesystem", "usage", "-b", mountPoint)
-	out, err := cmd.Output()
+	out, err := runDetail(detailTimeout, "btrfs", "filesystem", "usage", "-b", mountPoint)
+	if errors.Is(err, errDetailTimeout) {
+		u.DetailTimedOut = true
+		return u, nil
+	}
 	if err != nil {
 		return u, nil
 	}
 
 	parseUsage(&u, out)
 	return u, nil
+}
+
+var errDetailTimeout = errors.New("btrfs detail timed out")
+
+// runDetail runs a command and returns its standard output, or errDetailTimeout after timeout (0: no limit). On
+// timeout the process is killed, but runDetail does not wait for it: a process blocked in the kernel only exits
+// once its I/O returns, and it is reaped in the background then.
+func runDetail(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	cmd := exec.Command(name, args...)
+	if timeout <= 0 {
+		return cmd.Output()
+	}
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return stdout.Bytes(), err
+	case <-timer.C:
+		_ = cmd.Process.Kill()
+		return nil, errDetailTimeout
+	}
 }
 
 // parseUsage fills u from the output of `btrfs filesystem usage -b`.

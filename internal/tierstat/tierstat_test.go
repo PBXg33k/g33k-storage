@@ -12,7 +12,7 @@ import (
 
 func TestCollect(t *testing.T) {
 	cfg := &config.Config{}
-	for i, id := range []string{"hang", "ok", "full", "ro", "unmounted", "missing", "lowalloc", "slack"} {
+	for i, id := range []string{"hang", "ok", "full", "ro", "unmounted", "missing", "lowalloc", "slack", "slow", "slowfull"} {
 		cfg.Tiers = append(cfg.Tiers, config.TierConfig{ID: id, Rank: i, HighWatermarkPct: 90, MinUnallocatedPct: 5})
 	}
 	block := make(chan struct{})
@@ -36,13 +36,17 @@ func TestCollect(t *testing.T) {
 			u.HasBtrfsDetail, u.UnallocatedBytes, u.SlackBytes = true, 1, 9
 		case "slack":
 			u.HasBtrfsDetail, u.UnallocatedBytes, u.SlackBytes = true, 40, 9
+		case "slow":
+			u.DetailTimedOut = true
+		case "slowfull":
+			u.DetailTimedOut, u.UsedBytes = true, 95
 		}
 		return u, nil
 	}, 100*time.Millisecond)
 	if d := time.Since(start); d > 2*time.Second {
 		t.Fatalf("took %s", d)
 	}
-	want := []string{"TIMEOUT", "OK", "ABOVE_HIGH_WM", "DEGRADED_RO", "UNMOUNTED", "MISSING", "LOW_UNALLOCATED", "RESIZE_SLACK_AVAILABLE"}
+	want := []string{"TIMEOUT", "OK", "ABOVE_HIGH_WM", "DEGRADED_RO", "UNMOUNTED", "MISSING", "LOW_UNALLOCATED", "RESIZE_SLACK_AVAILABLE", "SLOW", "ABOVE_HIGH_WM"}
 	for i, w := range want {
 		if got[i].State != w || got[i].ID != cfg.Tiers[i].ID {
 			t.Errorf("%s: %s, want %s", got[i].ID, got[i].State, w)
@@ -50,6 +54,9 @@ func TestCollect(t *testing.T) {
 	}
 	if got[0].Error == "" || got[1].UsedBytes != 50 || got[1].UnallocatedBytes != nil || *got[6].UnallocatedBytes != 1 {
 		t.Fatalf("%+v", got)
+	}
+	if got[8].Error != "" || got[8].Note == "" || got[8].UsedBytes != 50 || got[8].AvailableBytes == nil || got[1].Note != "" {
+		t.Fatalf("slow tier: %+v", got[8])
 	}
 }
 
