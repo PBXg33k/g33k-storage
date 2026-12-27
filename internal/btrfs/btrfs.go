@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/dustin/go-humanize"
 	"golang.org/x/sys/unix"
 )
 
@@ -27,6 +28,68 @@ type Usage struct {
 	SlackBytes       uint64
 	HasBtrfsDetail   bool
 	KernelReadOnly   bool
+	// MetadataProfile is the metadata block group profile (e.g. "RAID1C3", "DUP"), "" when unknown.
+	MetadataProfile string
+	// DeviceUnallocated maps each device path to its unallocated bytes. btrfs-progs prints it only when run as
+	// root; nil otherwise.
+	DeviceUnallocated map[string]uint64
+}
+
+// MetadataChunkBytes is how much unallocated space a device needs to take a stripe of a new metadata chunk.
+// Btrfs allocates 1 GiB metadata chunks on file systems over 50 GiB; keeping this much per device is conservative.
+const MetadataChunkBytes = 1 << 30
+
+// MetadataDevicesNeeded is how many distinct devices a new metadata chunk of profile needs (its copies or minimum
+// stripes). Unknown profiles count as 1.
+func MetadataDevicesNeeded(profile string) int {
+	switch strings.ToUpper(profile) {
+	case "RAID1", "RAID10", "RAID5":
+		return 2
+	case "RAID1C3", "RAID6":
+		return 3
+	case "RAID1C4":
+		return 4
+	default: // single, DUP, RAID0
+		return 1
+	}
+}
+
+// DevicesWithUnallocated counts devices with at least min bytes unallocated (0 when per-device data is missing).
+func (u Usage) DevicesWithUnallocated(min uint64) int {
+	n := 0
+	for _, v := range u.DeviceUnallocated {
+		if v >= min {
+			n++
+		}
+	}
+	return n
+}
+
+// UnallocatedShortfall says why unallocated space is below the configured floor, or returns "" when it is not.
+// With minBytes > 0 the absolute floor replaces minPct, and when per-device data is known at least
+// MetadataDevicesNeeded(profile) devices must each have MetadataChunkBytes unallocated, or the file system cannot
+// add a metadata chunk however large the total is. Without Btrfs detail it never reports a shortfall.
+func (u Usage) UnallocatedShortfall(minPct float64, minBytes uint64) string {
+	if !u.HasBtrfsDetail {
+		return ""
+	}
+	if minBytes == 0 {
+		if u.UnallocatedPct() < minPct {
+			return fmt.Sprintf("unallocated %.2f%% (%s) < min %.2f%%", u.UnallocatedPct(), humanize.IBytes(u.UnallocatedBytes), minPct)
+		}
+		return ""
+	}
+	if u.UnallocatedBytes < minBytes {
+		return fmt.Sprintf("unallocated %s < min %s", humanize.IBytes(u.UnallocatedBytes), humanize.IBytes(minBytes))
+	}
+	if u.DeviceUnallocated != nil {
+		need := MetadataDevicesNeeded(u.MetadataProfile)
+		if have := u.DevicesWithUnallocated(MetadataChunkBytes); have < need {
+			return fmt.Sprintf("only %d device(s) with >= 1 GiB unallocated, %s metadata needs %d (total %s)",
+				have, u.MetadataProfile, need, humanize.IBytes(u.UnallocatedBytes))
+		}
+	}
+	return ""
 }
 
 func (u Usage) UsedPct() float64 {
@@ -117,9 +180,44 @@ func InspectTierMount(mountPoint string, fsType string, requireMountPoint bool) 
 		return u, nil
 	}
 
+	parseUsage(&u, out)
+	return u, nil
+}
+
+// parseUsage fills u from the output of `btrfs filesystem usage -b`.
+func parseUsage(u *Usage, out []byte) {
+	section := "Overall"
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		raw := scanner.Text()
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if raw == line && strings.HasSuffix(strings.Fields(line)[0], ":") {
+			// Section header at column 0: "Overall:", "Data,single: Size:…", "Metadata,RAID1C3: Size:…", "Unallocated:".
+			section = strings.TrimSuffix(strings.Fields(line)[0], ":")
+			if kind, profile, ok := strings.Cut(section, ","); ok && strings.Contains(kind, "Metadata") {
+				if u.MetadataProfile == "" || MetadataDevicesNeeded(profile) > MetadataDevicesNeeded(u.MetadataProfile) {
+					u.MetadataProfile = profile
+				}
+			}
+			continue
+		}
+		if section == "Unallocated" {
+			if f := strings.Fields(line); len(f) == 2 {
+				if v, err := strconv.ParseUint(f[1], 10, 64); err == nil {
+					if u.DeviceUnallocated == nil {
+						u.DeviceUnallocated = map[string]uint64{}
+					}
+					u.DeviceUnallocated[f[0]] = v
+				}
+			}
+			continue
+		}
+		if section != "Overall" {
+			continue
+		}
 		switch {
 		case strings.HasPrefix(line, "Device size:"):
 			if v, ok := parseTrailingUint(line); ok && v > 0 {
@@ -155,7 +253,6 @@ func InspectTierMount(mountPoint string, fsType string, requireMountPoint bool) 
 			}
 		}
 	}
-	return u, nil
 }
 
 func parseTrailingUint(line string) (uint64, bool) {

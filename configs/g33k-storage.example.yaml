@@ -75,6 +75,9 @@ tiers:
     min_free_bytes: 400GiB
     bees_unit: beesd@11111111-2222-3333-4444-555555555555.service
     min_unallocated_pct: 5.0
+    # min_unallocated_bytes: 100GiB # optional: absolute floor that replaces min_unallocated_pct (5% of a large pool is a
+    #                               # lot). It also needs as many devices with >= 1 GiB unallocated as the metadata
+    #                               # profile has copies (3 for RAID1C3), so bees stops when only 1-2 devices have room.
     # max_concurrent_writes: 1 # optional: parallel moves writing into this tier (default 1 = exclusive). Raise it
     #                          # (e.g. 4) for a destination limited by per-file latency, such as an NFS tier.
     # walk_concurrency: 0 # optional: directories the planner reads at once while scanning this tier. 0 (default)

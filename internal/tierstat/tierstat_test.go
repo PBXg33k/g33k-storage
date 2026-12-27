@@ -80,3 +80,22 @@ func TestAvailable(t *testing.T) {
 		t.Error("available reported for a tier that could not be inspected")
 	}
 }
+
+func TestBuildLowUnallocatedBytes(t *testing.T) {
+	const GiB = 1 << 30
+	tc := config.TierConfig{ID: "ssd", HighWatermarkPct: 90, MinUnallocatedPct: 5, MinUnallocatedBytesParsed: 100 * GiB}
+	u := btrfs.Usage{TotalBytes: 20000 * GiB, UsedBytes: 10000 * GiB, FreeBytes: 10000 * GiB, HasBtrfsDetail: true,
+		UnallocatedBytes: 150 * GiB, MetadataProfile: "RAID1C3"}
+	// 0.75% unallocated is under the 5% default, but the absolute floor replaces it.
+	if s := build(tc, u, nil); s.State != "OK" {
+		t.Fatalf("150 GiB over 3 devices unknown: %s", s.State)
+	}
+	u.DeviceUnallocated = map[string]uint64{"a": 148 * GiB, "b": GiB, "c": GiB}
+	if s := build(tc, u, nil); s.State != "OK" {
+		t.Fatalf("3 devices with room: %s", s.State)
+	}
+	u.DeviceUnallocated["c"] = 1 << 20
+	if s := build(tc, u, nil); s.State != "LOW_UNALLOCATED" {
+		t.Fatalf("2 devices with room: %s", s.State)
+	}
+}
