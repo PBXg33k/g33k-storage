@@ -287,7 +287,12 @@ func runPlan(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	plan, err := planner.BuildPlanWithOptions(ctx, cfg, st, planner.Options{Filter: filter})
+	// Progress goes to stderr; this plan's scan times are not recorded.
+	watch := newPlanWatch("plan", "run")
+	watch.listenUSR2()
+	watch.setup(cfg, st, nil, false)
+	plan, err := planner.BuildPlanWithOptions(ctx, cfg, st, planner.Options{Filter: filter, Progress: watch.start()})
+	watch.finish(plan)
 	if err != nil {
 		log.Fatalf("plan error: %v", err)
 	}

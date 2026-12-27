@@ -201,11 +201,33 @@ func (d *DB) ingestLine(tx *sql.Tx, line []byte) error {
 		if err := ensureRun(tx, h.RunID, ts); err != nil {
 			return err
 		}
-		if _, err := tx.Exec("UPDATE runs SET planned_moves = ?, planned_bytes = ?, plan_ms = ?, degraded = ? WHERE run_id = ?",
-			ev.PlannedMoves, int64(ev.PlannedBytes), ev.PlanMS, string(degraded), h.RunID); err != nil {
+		if ev.Scan == nil {
+			ev.Scan = []events.TierScan{}
+		}
+		scanTimes, err := json.Marshal(ev.Scan)
+		if err != nil {
+			return err
+		}
+		var passes *int64
+		if ev.PassesMS > 0 {
+			passes = &ev.PassesMS
+		}
+		if _, err := tx.Exec("UPDATE runs SET planned_moves = ?, planned_bytes = ?, plan_ms = ?, degraded = ?, progress = NULL, scan = ?, passes_ms = ? WHERE run_id = ?",
+			ev.PlannedMoves, int64(ev.PlannedBytes), ev.PlanMS, string(degraded), string(scanTimes), passes, h.RunID); err != nil {
 			return err
 		}
 		return nil
+	case "plan_progress":
+		if _, err := decode[events.PlanProgress](line); err != nil {
+			return err
+		}
+		if err := ensureRun(tx, h.RunID, ts); err != nil {
+			return err
+		}
+		// Only the latest is kept, and only until the plan is done: the line is shown as is.
+		_, err := tx.Exec(`UPDATE runs SET progress = ? WHERE run_id = ? AND ended IS NULL AND planned_moves IS NULL
+			AND COALESCE(json_extract(progress, '$.seq'), 0) < ?`, string(line), h.RunID, h.Seq)
+		return err
 	case "move_start":
 		ev, err := decode[events.MoveStart](line)
 		if err != nil {
@@ -241,7 +263,7 @@ func (d *DB) ingestLine(tx *sql.Tx, line []byte) error {
 		if _, err := tx.Exec("DELETE FROM active_moves WHERE run_id = ?", h.RunID); err != nil {
 			return err
 		}
-		_, err = tx.Exec(`UPDATE runs SET ended = ?, status = ?, stage = ?, error = ?, exit_code = ?, attempted = ?, succeeded = ?,
+		_, err = tx.Exec(`UPDATE runs SET progress = NULL, ended = ?, status = ?, stage = ?, error = ?, exit_code = ?, attempted = ?, succeeded = ?,
 			skipped_open = ?, skipped_other = ?, failed = ?, bytes_moved = ?, peak_concurrency = MAX(peak_concurrency, ?), duration_ms = ? WHERE run_id = ?`,
 			ts, ev.Status, ev.Stage, ev.Error, ev.ExitCode, ev.Attempted, ev.Succeeded,
 			ev.SkippedOpen, ev.SkippedOther, ev.Failed, int64(ev.BytesMoved), ev.PeakConcurrency, ev.DurationMS, h.RunID)

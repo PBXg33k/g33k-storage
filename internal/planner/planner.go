@@ -73,6 +73,9 @@ type TierSnapshot struct {
 	ProjectedUsed    uint64            `json:"projected_used"`
 	ProjectedUsedPct float64           `json:"projected_used_pct"`
 	FileCount        int               `json:"file_count"`
+	DirCount         int64             `json:"dir_count,omitempty"`
+	ScanMS           int64             `json:"scan_ms,omitempty"`  // walking the tree
+	GroupMS          int64             `json:"group_ms,omitempty"` // sorting and grouping it afterwards
 	Missing          bool              `json:"missing"`
 	DegradedReadOnly bool              `json:"degraded_read_only"`
 	FilteredOut      bool              `json:"filtered_out,omitempty"`
@@ -106,6 +109,9 @@ type Plan struct {
 	Moves         []MoveOp          `json:"moves"`
 	Shadows       []ShadowDuplicate `json:"shadow_duplicates"`
 	TotalBytes    uint64            `json:"total_bytes"`
+	// ScanMS is the scan of every tier, until the slowest one was done; PassesMS the planning after it.
+	ScanMS   int64 `json:"scan_ms"`
+	PassesMS int64 `json:"passes_ms"`
 }
 
 // TargetFilter restricts which tiers participate in a planner/mover pass and which tiers may receive moves.
@@ -348,6 +354,8 @@ type Options struct {
 	// WholeBacklog ignores max_bytes_per_run and max_recall_files_per_run, so the plan shows where every
 	// tier ends up once all pending moves are done, instead of what a single run would do.
 	WholeBacklog bool
+	// Progress, if set, is updated while the plan is made.
+	Progress *Progress
 }
 
 func BuildPlan(cfg *config.Config, st *store.Store) (*Plan, error) {
@@ -369,6 +377,15 @@ func BuildPlanWithOptions(ctx context.Context, cfg *config.Config, st *store.Sto
 		inspect = btrfs.InspectMount
 	}
 	filter := opts.Filter
+	prog := opts.Progress
+	var active []config.TierConfig
+	for _, t := range cfg.Tiers {
+		if filter.AllowsActiveTier(t) {
+			active = append(active, t)
+		}
+	}
+	tierProg := prog.begin(active)
+	defer prog.setPhase(planDone)
 
 	now := time.Now()
 	nowUnix := now.Unix()
@@ -397,7 +414,10 @@ func BuildPlanWithOptions(ctx context.Context, cfg *config.Config, st *store.Sto
 	tierGroups := make([][]*InodeGroup, len(cfg.Tiers))
 	var skippedTiers []string
 
+	scanStart := time.Now()
+	prog.setPhase(planScanning)
 	var wg sync.WaitGroup
+	activeIdx := 0
 	for idx, tier := range cfg.Tiers {
 		if !filter.AllowsActiveTier(tier) {
 			snapshots[idx] = TierSnapshot{
@@ -408,6 +428,8 @@ func BuildPlanWithOptions(ctx context.Context, cfg *config.Config, st *store.Sto
 			skippedTiers = append(skippedTiers, tier.ID)
 			continue
 		}
+		tp := tierProg[activeIdx]
+		activeIdx++
 		wg.Add(1)
 		go func(i int, t config.TierConfig) {
 			defer wg.Done()
@@ -418,21 +440,26 @@ func BuildPlanWithOptions(ctx context.Context, cfg *config.Config, st *store.Sto
 			if err := tiercheck.Verify(t); err != nil {
 				snap.Missing = true
 				snapshots[i] = snap
+				tp.setPhase(tierMissing, prog.nowNs())
 				return
 			}
 			usage, err := inspect(t.MountPoint, t.FSType)
 			if err != nil {
 				snap.Missing = true
 				snapshots[i] = snap
+				tp.setPhase(tierMissing, prog.nowNs())
 				return
 			}
 			snap.Usage = usage
 			snap.ProjectedUsed = usage.UsedBytes
 			snap.DegradedReadOnly = !t.ReadOnly && usage.KernelReadOnly
 
-			scan := scanTier(ctx, cfg, t, fileHeat, dirHeat, clock, skipExt, nowUnix)
+			scan := scanTier(ctx, cfg, t, fileHeat, dirHeat, clock, skipExt, nowUnix, prog, tp)
 			groups := scan.groups
 			snap.FileCount = scan.fileCount
+			snap.DirCount = scan.dirCount
+			snap.ScanMS = scan.walkTime.Milliseconds()
+			snap.GroupMS = scan.groupTime.Milliseconds()
 			snap.TempFiles = scan.tempFiles
 			if t.MinFileSizeParsed > 0 {
 				snap.MinFileSize = &MinFileSizeStats{}
@@ -451,6 +478,8 @@ func BuildPlanWithOptions(ctx context.Context, cfg *config.Config, st *store.Sto
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	passesStart := time.Now()
+	prog.setPhase(planPlanning)
 
 	// Detect shadowed relative paths across multiple tiers
 	pathTiers := make(map[string][]string)
@@ -934,6 +963,8 @@ func BuildPlanWithOptions(ctx context.Context, cfg *config.Config, st *store.Sto
 		Moves:         moves,
 		Shadows:       shadows,
 		TotalBytes:    totalPlanned,
+		ScanMS:        passesStart.Sub(scanStart).Milliseconds(),
+		PassesMS:      time.Since(passesStart).Milliseconds(),
 	}, nil
 }
 

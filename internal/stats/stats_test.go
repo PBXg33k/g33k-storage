@@ -728,3 +728,56 @@ PRAGMA user_version = 1;
 		t.Fatalf("expected finished run with 0 active moves and PeakConcurrency=2, got %+v err=%v", rs[0], err)
 	}
 }
+
+func TestPlanProgressShownWhilePlanning(t *testing.T) {
+	d, f := newDB(t), newFeed(t)
+	f.add("P", "run_start", 0, events.RunStart{Trigger: "service", InvocationID: "ip"})
+	f.add("P", "plan_progress", 1, events.PlanProgress{Phase: events.PlanScanning, ElapsedMS: 60000,
+		Tiers: []events.PlanTierProgress{{ID: "nfs", Phase: events.TierScanning, Files: 10, Workers: 16,
+			Busy: []events.PlanWorker{{Dir: "/mnt/nfs/a", ForMS: 5}}}}})
+	f.add("P", "plan_progress", 2, events.PlanProgress{Phase: events.PlanScanning, ElapsedMS: 120000,
+		Tiers: []events.PlanTierProgress{{ID: "nfs", Phase: events.TierScanning, Files: 20, Workers: 16}}})
+	scan(t, d, f)
+	planning := func() map[string]any {
+		t.Helper()
+		rs, err := d.Runs(1<<62, 10)
+		if err != nil || len(rs) != 1 {
+			t.Fatalf("runs %+v %v", rs, err)
+		}
+		if rs[0].Planning == nil {
+			return nil
+		}
+		var m map[string]any
+		if err := json.Unmarshal(rs[0].Planning, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	if m := planning(); m == nil || m["seq"] != float64(3) || m["tiers"].([]any)[0].(map[string]any)["files"] != float64(20) {
+		t.Fatalf("latest progress %v", m)
+	}
+	// Re-reading the file from the start keeps the latest.
+	p := filepath.Join(f.dir, "2026-11-30.ndjson")
+	b, _ := os.ReadFile(p)
+	_ = os.WriteFile(p+".new", b, 0o640)
+	_ = os.Rename(p+".new", p)
+	scan(t, d, f)
+	if m := planning(); m == nil || m["seq"] != float64(3) {
+		t.Fatalf("after re-read %v", m)
+	}
+	f.add("P", "run_planned", 3, events.RunPlanned{PlannedMoves: 1, PlannedBytes: 5, PlanMS: 180000, PassesMS: 4000,
+		Scan: []events.TierScan{{ID: "nfs", Files: 30, Dirs: 3, ScanMS: 170000, GroupMS: 2000}}})
+	f.add("P", "plan_progress", 3, events.PlanProgress{Phase: events.PlanPlanning}) // late: ignored
+	scan(t, d, f)
+	if m := planning(); m != nil {
+		t.Fatalf("progress after run_planned: %v", m)
+	}
+	rs, _ := d.Runs(1<<62, 10)
+	if len(rs[0].Scan) != 1 || rs[0].Scan[0] != (events.TierScan{ID: "nfs", Files: 30, Dirs: 3, ScanMS: 170000, GroupMS: 2000}) ||
+		rs[0].PassesMS == nil || *rs[0].PassesMS != 4000 {
+		t.Fatalf("scan times %+v passes %v", rs[0].Scan, rs[0].PassesMS)
+	}
+	if bad, _ := d.metaInt("bad_lines"); bad != 0 {
+		t.Fatalf("bad lines %d", bad)
+	}
+}

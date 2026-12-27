@@ -276,9 +276,14 @@ type MoverConfig struct {
 	//     heat.ignore_comms and heat.ignore_cgroup_substrings, so only real reads count. Reads made while heatd was
 	//     not running are not seen.
 	IdleSource string `yaml:"idle_source,omitempty"`
+	// ProgressInterval is how often a run logs its planning progress and records it as a plan_progress event
+	// (default 60s; "0" turns both off). SIGUSR2 logs it at any time.
+	ProgressInterval string `yaml:"progress_interval,omitempty"`
 
 	MaxBytesPerRunParsed uint64        `yaml:"-"`
 	MaxRunDurationParsed time.Duration `yaml:"-"`
+	// ProgressIntervalParsed is 0 when progress reports are off.
+	ProgressIntervalParsed time.Duration `yaml:"-"`
 }
 
 func Load(path string) (*Config, error) {
@@ -606,6 +611,16 @@ func (c *Config) NormalizeAndValidate() error {
 			return fmt.Errorf("invalid mover.max_run_duration %q (a duration such as 4h or 90m; empty or 0 for no limit)", c.Mover.MaxRunDuration)
 		}
 		c.Mover.MaxRunDurationParsed = d
+	}
+	c.Mover.ProgressIntervalParsed = time.Minute
+	if v := strings.TrimSpace(c.Mover.ProgressInterval); v == "0" {
+		c.Mover.ProgressIntervalParsed = 0
+	} else if v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 5*time.Second {
+			return fmt.Errorf("invalid mover.progress_interval %q (a duration of at least 5s such as 60s, or 0 for off)", c.Mover.ProgressInterval)
+		}
+		c.Mover.ProgressIntervalParsed = d
 	}
 	switch c.Mover.IdleSource = strings.ToLower(strings.TrimSpace(c.Mover.IdleSource)); c.Mover.IdleSource {
 	case "":

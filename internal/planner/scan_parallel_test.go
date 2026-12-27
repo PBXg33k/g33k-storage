@@ -61,7 +61,7 @@ func TestScanTierParallelMatchesSequential(t *testing.T) {
 	skipExt := map[string]bool{".part": true}
 	scan := func(n int) scanResult {
 		tier := config.TierConfig{ID: "t", StorageRoot: root, WalkConcurrency: n}
-		return scanTier(context.Background(), cfg, tier, nil, nil, idleClock{}, skipExt, 0)
+		return scanTier(context.Background(), cfg, tier, nil, nil, idleClock{}, skipExt, 0, nil, nil)
 	}
 	want := scan(1)
 	// 80 generated files, a.txt, "a b/c", Z/upper, .dotdir/kept.bin and two hardlinks; skipped dirs, dot files,
@@ -97,7 +97,7 @@ func TestScanTierParallelStopsWhenCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	tier := config.TierConfig{ID: "t", StorageRoot: root, WalkConcurrency: 8}
-	if r := scanTier(ctx, &config.Config{}, tier, nil, nil, idleClock{}, nil, 0); r.fileCount != 0 || len(r.groups) != 0 {
+	if r := scanTier(ctx, &config.Config{}, tier, nil, nil, idleClock{}, nil, 0, nil, nil); r.fileCount != 0 || len(r.groups) != 0 {
 		t.Fatalf("a cancelled parallel scan walked %d files", r.fileCount)
 	}
 }

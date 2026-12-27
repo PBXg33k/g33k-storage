@@ -279,6 +279,7 @@ mover:
   proactive_drain: false # true = also demote aged cold files from tiers above their low watermark (into tiers that stay under theirs)
   # max_run_duration: 4h # Stop starting moves after this long (counted from the end of planning), finish the ones in
   #                      # progress and end with status time_limit; the next run plans again. Empty/0 = no limit.
+  # progress_interval: 60s # Log the planning progress and record a plan_progress event this often (default 60s; 0 = off)
   verify_blake3: true
   verify_blake3_remote: false # Skip redundant full-file WAN S3 re-download after authenticated JuiceFS upload
   # verify_blake3_nfs: true # Read every file back from an NFS tier to check its digest (default true); false relies

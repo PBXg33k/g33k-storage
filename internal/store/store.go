@@ -102,6 +102,14 @@ CREATE TABLE IF NOT EXISTS move_history (
 	size_bytes   INTEGER NOT NULL,
 	blake3       TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS plan_scans (
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	finished_unix INTEGER NOT NULL,
+	kind          TEXT NOT NULL,
+	passes_ms     INTEGER NOT NULL,
+	tiers         TEXT NOT NULL
+);
 `
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
