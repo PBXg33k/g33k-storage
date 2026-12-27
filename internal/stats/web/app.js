@@ -69,6 +69,7 @@ const TIER_STATES = {
   OK: ['good', '✓', 'OK'], ABOVE_HIGH_WM: ['warning', '!', 'Above high watermark'], LOW_UNALLOCATED: ['warning', '!', 'Low unallocated space'],
   RESIZE_SLACK_AVAILABLE: ['active', 'i', 'Unused device space'], DEGRADED_RO: ['critical', '×', 'Read-only (degraded)'],
   UNMOUNTED: ['critical', '×', 'Not mounted'], MISSING: ['critical', '×', 'Missing'], TIMEOUT: ['critical', '×', 'No answer'],
+  SLOW: ['warning', '!', 'Slow to answer'],
 };
 const RUN_STATES = {
   running: ['active', '▶', 'Running'], ok: ['good', '✓', 'Finished'], drained: ['good', '✓', 'Stopped gracefully'], time_limit: ['good', '✓', 'Stopped at time limit'], partial: ['warning', '!', 'Finished with failures'],
@@ -120,7 +121,8 @@ function tierCard(t, proj) {
     bar,
     el('div', { class: 'row sub' }, el('span', {}, `${bytes(t.used_bytes)} of ${bytes(t.total_bytes)}`), el('span', {}, `${pct.toFixed(1)}%`)),
     ...(pr ? [el('div', { class: `sub ${pr.cls}`, title: pr.tip }, `▼ ${pr.text}${proj.stale ? ` · outdated, planned ${when(proj.ts)}` : ''}`)] : []),
-    el('div', { class: 'sub' }, [`${bytes(t.free_bytes)} free`, t.unallocated_bytes !== undefined && `${bytes(t.unallocated_bytes)} unallocated`, t.read_only && 'read-only', marks.length && `target ${t.low_watermark_pct}–${t.high_watermark_pct}%`].filter(Boolean).join(' · ')));
+    el('div', { class: 'sub' }, [`${bytes(t.free_bytes)} free`, t.unallocated_bytes !== undefined && `${bytes(t.unallocated_bytes)} unallocated`, t.read_only && 'read-only', marks.length && `target ${t.low_watermark_pct}–${t.high_watermark_pct}%`].filter(Boolean).join(' · ')),
+    ...(t.note ? [el('div', { class: 'sub' }, t.note)] : []));
   return card;
 }
 function groupCard(g, tiers) {

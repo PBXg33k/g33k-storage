@@ -13,6 +13,10 @@ import (
 
 const DefaultTimeout = 10 * time.Second
 
+// DetailTimeout limits the Btrfs detail step of Inspect. It is shorter than DefaultTimeout, so a busy tier still
+// reports its statfs figures (state SLOW) instead of no answer.
+const DetailTimeout = 6 * time.Second
+
 type Tier struct {
 	ID               string  `json:"id"`
 	Rank             int     `json:"rank"`
@@ -21,6 +25,7 @@ type Tier struct {
 	ReadOnly         bool    `json:"read_only"`
 	State            string  `json:"state"`
 	Error            string  `json:"error,omitempty"`
+	Note             string  `json:"note,omitempty"` // why the state is SLOW; the figures are still valid
 	TotalBytes       uint64  `json:"total_bytes"`
 	UsedBytes        uint64  `json:"used_bytes"`
 	FreeBytes        uint64  `json:"free_bytes"`
@@ -49,11 +54,11 @@ func Inspect(t config.TierConfig) (btrfs.Usage, error) {
 			return btrfs.Usage{}, err
 		}
 	}
-	return btrfs.InspectTierMount(t.MountPoint, t.FSType, t.RequiresMountPoint())
+	return btrfs.InspectTierMountWithin(t.MountPoint, t.FSType, t.RequiresMountPoint(), DetailTimeout)
 }
 
 // Collect returns one entry per tier, in configuration order. A tier that does not answer within
-// timeout gets state TIMEOUT.
+// timeout gets state TIMEOUT. One whose Btrfs detail was cut short gets state SLOW, unless a more serious state applies.
 func Collect(cfg *config.Config, inspect InspectFunc, timeout time.Duration) []Tier {
 	type result struct {
 		u   btrfs.Usage
@@ -134,6 +139,12 @@ func build(t config.TierConfig, u btrfs.Usage, err error) Tier {
 	}
 	if !t.ReadOnly && u.UsedPct() > t.HighWatermarkPct && s.State == "OK" {
 		s.State = "ABOVE_HIGH_WM"
+	}
+	if u.DetailTimedOut {
+		s.Note = "Btrfs detail took longer than " + DetailTimeout.String() + "; showing statfs figures only"
+		if s.State == "OK" {
+			s.State = "SLOW"
+		}
 	}
 	return s
 }

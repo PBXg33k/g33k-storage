@@ -1,8 +1,10 @@
 package btrfs
 
 import (
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Output of `btrfs filesystem usage -b` as root on an 11-device pool with RAID1C3 metadata, trimmed.
@@ -110,5 +112,25 @@ func TestUnallocatedShortfall(t *testing.T) {
 	}
 	if got := (Usage{}).UnallocatedShortfall(5, 100*GiB); got != "" {
 		t.Errorf("no btrfs detail: %q", got)
+	}
+}
+
+func TestRunDetail(t *testing.T) {
+	start := time.Now()
+	if _, err := runDetail(100*time.Millisecond, "sleep", "5"); !errors.Is(err, errDetailTimeout) {
+		t.Fatalf("err = %v, want timeout", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("took %s", d)
+	}
+	out, err := runDetail(5*time.Second, "echo", "hi")
+	if err != nil || string(out) != "hi\n" {
+		t.Fatalf("%q %v", out, err)
+	}
+	if out, err := runDetail(0, "echo", "hi"); err != nil || string(out) != "hi\n" {
+		t.Fatalf("no limit: %q %v", out, err)
+	}
+	if _, err := runDetail(time.Second, "false"); err == nil || errors.Is(err, errDetailTimeout) {
+		t.Fatalf("failing command: %v", err)
 	}
 }
