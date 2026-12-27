@@ -202,6 +202,7 @@ g33k-statsd serve --events <dir> --db <dir>/stats.db --timezone Europe/London
 | Signal | Effect |
 |---|---|
 | `SIGUSR1` | **Drain:** finish the move in progress, start no more, end with the normal exit code. During planning, the plan finishes and nothing is moved. |
+| `SIGUSR2` | Log the planning progress now, every directory being read included (see [Planning progress](#planning-progress)). Changes nothing. |
 | `SIGTERM`, `SIGINT` | Abort the copy in progress (the temp file is removed, the source is untouched) and exit 1. Also works while draining. During planning, the scan stops at once and the run ends `cancelled` at stage `plan`. |
 
 ```bash
@@ -209,6 +210,39 @@ sudo systemctl kill -s SIGUSR1 --kill-whom=main g33k-mover.service
 ```
 
 The example unit passes `--drain-marker`, so a drained run skips `sync-critical` and `fstrim`. While a drained run is still finishing, a timer cannot start the next one: send `SIGTERM` if it has to end by a certain time.
+
+### Planning progress
+
+Planning scans every active tier in parallel, which can take hours on a large network tier. While it runs, the mover
+logs its progress every `mover.progress_interval` (default `60s`, `0` turns it off) and records it as a
+`plan_progress` event, which the statistics page shows on the running run:
+
+```
+[plan] 41m12s scanning: 4/5 tiers done, waiting on nfs-ds1813 · ETA ~38m00s (estimate)
+[plan] nfs-ds1813 scanning 41m00s: 1.81M of ~4.41M files, 92.1k dirs, queue 3.41k, 16/16 busy, 1.1k files/s, 51 dirs/s · ETA ~38m00s
+[plan]   nfs-ds1813 slow dir 3m12s (41k/80k entries): /mnt/ds1813/storage/...
+[plan] nvme scanned: 120k files, 9k dirs in 1m05s (walk 1m00s, grouping 5s)
+```
+
+Each tier goes through `checking` (mount check and usage), `scanning`, `grouping` (sorting and grouping the files by
+inode) and `done`; the plan through `starting` (loading heat), `scanning`, `planning` (the passes) and `done`. A worker
+that has been on one directory for over a minute is logged as a slow dir. `SIGUSR2` logs every busy worker:
+
+```bash
+sudo systemctl kill -s SIGUSR2 --kill-whom=main g33k-mover.service
+```
+
+Only send it to a binary that knows it: without a handler, `SIGUSR2` ends a process. `--kill-whom=main` keeps it from
+reaching the other processes of the unit.
+
+The ETA is an estimate. Every complete scan of a run or projection (not of `plan` or `run --dry-run`) records each
+tier's file and directory count and how long its walk and grouping took in the state DB (`plan_scans`, the last 50).
+A tier's ETA is then the files left to its previous count at the rate of the last 5 minutes, plus its previous grouping
+time; for the first 2 minutes it is the previous duration less the time so far. A tier past its previous count, or
+never scanned before, has no ETA. The plan's ETA is the slowest tier's plus the previous planning passes. `run_planned`
+carries the same per-tier times (`scan`, `passes_ms`), so the statistics page shows which tier made a plan slow.
+
+The counters cost no syscalls: the walk updates a few atomic counters per directory, and the reports read them.
 
 ### Time limit
 

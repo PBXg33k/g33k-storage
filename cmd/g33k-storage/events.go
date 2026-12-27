@@ -64,8 +64,13 @@ func runEvents(args []string) {
 		// The mover stops this unit when it starts. A stop ends the scan at once and is not a failure.
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
+		// Progress goes to the journal only: its events would show as a mover run in the statistics.
+		watch := newPlanWatch("projection", "projection")
+		watch.listenUSR2()
+		watch.setup(cfg, st, nil, true)
 		start := time.Now()
-		plan, err := planner.BuildPlanWithOptions(ctx, cfg, st, planner.Options{Filter: filter, WholeBacklog: true})
+		plan, err := planner.BuildPlanWithOptions(ctx, cfg, st, planner.Options{Filter: filter, WholeBacklog: true, Progress: watch.start()})
+		watch.finish(plan)
 		if err != nil && ctx.Err() != nil {
 			log.Printf("projection: stopped after %s, nothing recorded", time.Since(start).Round(time.Second))
 			return

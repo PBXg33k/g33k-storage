@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 2
+const schemaVersion = 3
 
 // Every time column is in Unix milliseconds. Days are calendar days in the configured time zone.
 //
@@ -50,7 +50,10 @@ CREATE TABLE IF NOT EXISTS runs (
 	failed           INTEGER NOT NULL DEFAULT 0,
 	bytes_moved      INTEGER NOT NULL DEFAULT 0,
 	peak_concurrency INTEGER NOT NULL DEFAULT 0,
-	duration_ms      INTEGER
+	duration_ms      INTEGER,
+	progress         TEXT,                       -- the latest plan_progress event while planning
+	scan             TEXT NOT NULL DEFAULT '[]', -- run_planned's per-tier scan times
+	passes_ms        INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_runs_started ON runs (started);
 CREATE INDEX IF NOT EXISTS idx_runs_invocation ON runs (invocation_id);
@@ -216,14 +219,21 @@ func (d *DB) init() error {
 	if v > schemaVersion {
 		return fmt.Errorf("schema version %d is newer than this program supports (%d)", v, schemaVersion)
 	}
+	var ddls []string
 	if v == 1 {
-		for _, ddl := range []string{
+		ddls = append(ddls,
 			"ALTER TABLE runs ADD COLUMN peak_concurrency INTEGER NOT NULL DEFAULT 0",
-			"ALTER TABLE moves ADD COLUMN op INTEGER NOT NULL DEFAULT 0",
-		} {
-			if _, err := d.w.Exec(ddl); err != nil {
-				return err
-			}
+			"ALTER TABLE moves ADD COLUMN op INTEGER NOT NULL DEFAULT 0")
+	}
+	if v == 1 || v == 2 {
+		ddls = append(ddls,
+			"ALTER TABLE runs ADD COLUMN progress TEXT",
+			"ALTER TABLE runs ADD COLUMN scan TEXT NOT NULL DEFAULT '[]'",
+			"ALTER TABLE runs ADD COLUMN passes_ms INTEGER")
+	}
+	for _, ddl := range ddls {
+		if _, err := d.w.Exec(ddl); err != nil {
+			return err
 		}
 	}
 	if _, err := d.w.Exec(schema); err != nil {

@@ -88,6 +88,70 @@ type RunPlanned struct {
 	PlanMS        int64      `json:"plan_ms"`
 	Tiers         []TierRank `json:"tiers"`
 	DegradedTiers []string   `json:"degraded_tiers,omitempty"`
+	// Scan is what each scanned tier took; PassesMS is the planning after the scans.
+	Scan     []TierScan `json:"scan,omitempty"`
+	PassesMS int64      `json:"passes_ms,omitempty"`
+}
+
+// TierScan is one tier's finished scan.
+type TierScan struct {
+	ID      string `json:"id"`
+	Files   int64  `json:"files"`
+	Dirs    int64  `json:"dirs"`
+	ScanMS  int64  `json:"scan_ms"`  // walking the tree
+	GroupMS int64  `json:"group_ms"` // sorting and grouping by inode afterwards
+}
+
+// Phases of a plan and of one tier's scan, as PlanProgress reports them.
+const (
+	PlanStarting = "starting" // loading the heat data
+	PlanScanning = "scanning"
+	PlanPlanning = "planning" // the passes after the scans
+	PlanDone     = "done"
+
+	TierChecking = "checking" // mount check and usage
+	TierScanning = "scanning"
+	TierGrouping = "grouping"
+	TierDone     = "done"
+	TierMissing  = "missing"
+)
+
+// PlanProgress is a mover run's planning progress, written every mover.progress_interval until run_planned.
+// The ETA fields are estimates from the previous complete scans and the recent rate; absent means unknown.
+type PlanProgress struct {
+	Header
+	Phase     string             `json:"phase"`
+	ElapsedMS int64              `json:"elapsed_ms"`
+	PhaseMS   int64              `json:"phase_ms"` // time in the current phase
+	ETAMS     *int64             `json:"eta_ms,omitempty"`
+	Tiers     []PlanTierProgress `json:"tiers"`
+}
+
+type PlanTierProgress struct {
+	ID        string `json:"id"`
+	Phase     string `json:"phase"`
+	ElapsedMS int64  `json:"elapsed_ms"`        // since its scan started; the whole scan once done
+	WalkMS    int64  `json:"walk_ms,omitempty"` // the walk, once it is done and grouping has started
+	Files     int64  `json:"files"`             // files to plan found so far
+	Dirs      int64  `json:"dirs"`              // directories read
+	TempFiles int64  `json:"temp_files,omitempty"`
+	Queue     int64  `json:"queue"` // directories found but not read yet
+	Workers   int    `json:"workers"`
+	// Busy lists the directories being read now.
+	Busy        []PlanWorker `json:"busy,omitempty"`
+	FilesPerSec float64      `json:"files_per_s,omitempty"` // over the last few minutes
+	DirsPerSec  float64      `json:"dirs_per_s,omitempty"`
+	PrevFiles   int64        `json:"prev_files,omitempty"` // of the previous complete scan
+	PrevMS      int64        `json:"prev_ms,omitempty"`    // previous scan + grouping time
+	ETAMS       *int64       `json:"eta_ms,omitempty"`     // until this tier is done
+}
+
+// PlanWorker is one directory being read.
+type PlanWorker struct {
+	Dir     Path  `json:"dir"`
+	ForMS   int64 `json:"for_ms"`
+	Entries int64 `json:"entries"` // listed so far; 0 while the listing itself is in progress
+	Done    int64 `json:"done"`    // of those, handled
 }
 
 // MoveInfo describes one move. Hardlinked names move together and share one event.
@@ -208,6 +272,7 @@ type ProjectedTier struct {
 
 func (*RunStart) eventType() string       { return "run_start" }
 func (*RunPlanned) eventType() string     { return "run_planned" }
+func (*PlanProgress) eventType() string   { return "plan_progress" }
 func (*MoveStart) eventType() string      { return "move_start" }
 func (*Move) eventType() string           { return "move" }
 func (*MoveFailed) eventType() string     { return "move_failed" }

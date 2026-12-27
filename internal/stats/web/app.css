@@ -106,6 +106,8 @@ th { font-weight: 600; color: var(--ink2); } th:first-child, td:first-child { te
 .err { color: var(--ink); border-left: 3px solid var(--critical); padding-left: 8px; margin: 4px 0; overflow-wrap: anywhere; font-size: 13px; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 8px 0 0; font-size: 13px; } dt { color: var(--ink2); } dd { margin: 0; overflow-wrap: anywhere; }
 #more { margin-top: 10px; width: 100%; }
+#run .list.busy { margin-top: 6px; border-top: 0; } #run .list.busy > li { padding: 6px 0; }
+#run details { margin-top: 6px; } .plan-note { margin: 10px 0 0; }
 .empty { color: var(--ink2); padding: 12px 0; }
 @media (max-width: 560px) {
   #free th, #free td { padding: 6px 4px; } #free thead th { white-space: normal; }

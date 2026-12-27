@@ -26,7 +26,10 @@ import (
 // SIGUSR1 drains: the current move is completed, no more are started and the run ends normally.
 // mover.max_run_duration ends the run the same way, but leaves no drain marker: the post-run steps still run.
 // SIGTERM and SIGINT abort the current copy, also while draining, and stop planning.
+// SIGUSR2 logs the planning progress, worker directories included.
 func runMover(args []string) int {
+	watch := newPlanWatch("plan", "run")
+	watch.listenUSR2()
 	usr1 := make(chan os.Signal, 1)
 	signal.Notify(usr1, syscall.SIGUSR1)
 	defer signal.Stop(usr1)
@@ -67,7 +70,7 @@ func runMover(args []string) int {
 		close(drain)
 	}()
 
-	r := &moverRun{opts: mover.Options{DryRun: *dryRun, Drain: drain}, started: time.Now()}
+	r := &moverRun{opts: mover.Options{DryRun: *dryRun, Drain: drain}, started: time.Now(), watch: watch}
 	code, err := r.moveOnce(ctx, *cfgPath, *maxBytes, concurrencyOverride, tfFlags)
 	if err != nil {
 		log.Print(err)
@@ -82,6 +85,7 @@ type moverRun struct {
 	stage   string
 	sum     *mover.Summary
 	planned int // moves in the plan
+	watch   *planWatch
 }
 
 func (r *moverRun) moveOnce(ctx context.Context, cfgPath, maxBytes string, concurrencyOverride *int, tfFlags *targetFilterFlags) (int, error) {
@@ -148,7 +152,11 @@ func (r *moverRun) moveOnce(ctx context.Context, cfgPath, maxBytes string, concu
 	}
 	r.stage = "plan"
 	planStart := time.Now()
-	plan, err := planner.BuildPlanWithOptions(ctx, cfg, st, planner.Options{Filter: filter})
+	// A dry run changes nothing, the scan history included.
+	r.watch.setup(cfg, st, opts.Events, !opts.DryRun)
+	prog := r.watch.start()
+	plan, err := planner.BuildPlanWithOptions(ctx, cfg, st, planner.Options{Filter: filter, Progress: prog})
+	r.watch.finish(plan)
 	if err != nil {
 		if ctx.Err() != nil {
 			log.Printf("stopped while planning, after %s", time.Since(planStart).Round(time.Second))
@@ -166,6 +174,7 @@ func (r *moverRun) moveOnce(ctx context.Context, cfgPath, maxBytes string, concu
 	planned := &events.RunPlanned{
 		PlannedMoves: len(plan.Moves), PlannedBytes: plan.TotalBytes,
 		PlanMS: time.Since(planStart).Milliseconds(), DegradedTiers: plan.DegradedTiers,
+		Scan: plan.TierScans(), PassesMS: plan.PassesMS,
 	}
 	for _, t := range cfg.Tiers {
 		planned.Tiers = append(planned.Tiers, events.TierRank{ID: t.ID, Rank: t.Rank})

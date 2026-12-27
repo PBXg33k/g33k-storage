@@ -229,9 +229,13 @@ type RunRecord struct {
 	BytesMoved      int64        `json:"bytes_moved"`
 	PeakConcurrency int          `json:"peak_concurrency,omitempty"`
 	ActiveMoves     []ActiveMove `json:"active_moves,omitempty"`
-	DurationMS      *int64       `json:"duration_ms,omitempty"`
-	ServiceResult   string       `json:"service_result,omitempty"` // systemd's, which covers the whole unit
-	ServiceExit     string       `json:"service_exit,omitempty"`
+	// Planning is the latest plan_progress event of a run that is still planning, as the mover wrote it.
+	Planning      json.RawMessage   `json:"planning,omitempty"`
+	Scan          []events.TierScan `json:"scan,omitempty"` // what each tier's scan took
+	PassesMS      *int64            `json:"passes_ms,omitempty"`
+	DurationMS    *int64            `json:"duration_ms,omitempty"`
+	ServiceResult string            `json:"service_result,omitempty"` // systemd's, which covers the whole unit
+	ServiceExit   string            `json:"service_exit,omitempty"`
 }
 
 // Runs returns runs, newest first. A service start that failed before its run began is one too. Counters
@@ -240,10 +244,18 @@ func (d *DB) Runs(before int64, limit int) ([]RunRecord, error) {
 	recs, err := query(d.r, func(r *sql.Rows) (rec RunRecord, err error) {
 		var started int64
 		var ended sql.NullInt64
-		var degraded string
+		var degraded, scanTimes string
+		var progress sql.NullString
 		if err = r.Scan(&rec.RunID, &started, &ended, &rec.Trigger, &rec.Filter, &rec.Status, &rec.Stage, &rec.Error, &rec.ExitCode,
 			&rec.PlannedMoves, &rec.PlannedBytes, &rec.PlanMS, &degraded, &rec.Attempted, &rec.Succeeded, &rec.SkippedOpen,
-			&rec.SkippedOther, &rec.Failed, &rec.BytesMoved, &rec.PeakConcurrency, &rec.DurationMS, &rec.ServiceResult, &rec.ServiceExit); err != nil {
+			&rec.SkippedOther, &rec.Failed, &rec.BytesMoved, &rec.PeakConcurrency, &rec.DurationMS, &progress, &scanTimes, &rec.PassesMS,
+			&rec.ServiceResult, &rec.ServiceExit); err != nil {
+			return
+		}
+		if progress.Valid && rec.Status == "running" && !ended.Valid {
+			rec.Planning = json.RawMessage(progress.String)
+		}
+		if err = json.Unmarshal([]byte(scanTimes), &rec.Scan); err != nil {
 			return
 		}
 		rec.Started = time.UnixMilli(started).UTC()
@@ -256,10 +268,12 @@ func (d *DB) Runs(before int64, limit int) ([]RunRecord, error) {
 	}, `
 WITH r AS (
 	SELECT run_id, started, ended, trigger, filter, status, stage, error, exit_code, planned_moves, planned_bytes, plan_ms, degraded,
-		attempted, succeeded, skipped_open, skipped_other, failed, bytes_moved, peak_concurrency, duration_ms, invocation_id
+		attempted, succeeded, skipped_open, skipped_other, failed, bytes_moved, peak_concurrency, duration_ms, progress, scan, passes_ms,
+		invocation_id
 	FROM runs
 	UNION ALL
-	SELECT run_id, ts, ts, 'service', '', 'start_failed', '', '', NULL, NULL, NULL, NULL, '[]', 0, 0, 0, 0, 0, 0, 0, NULL, invocation_id
+	SELECT run_id, ts, ts, 'service', '', 'start_failed', '', '', NULL, NULL, NULL, NULL, '[]', 0, 0, 0, 0, 0, 0, 0, NULL, NULL, '[]', NULL,
+		invocation_id
 	FROM unit_results u
 	WHERE service_result <> 'success' AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.invocation_id = u.invocation_id AND u.invocation_id <> '')
 ), p AS (
@@ -273,7 +287,7 @@ WITH r AS (
 SELECT p.run_id, p.started, p.ended, p.trigger, p.filter, p.status, p.stage, p.error, p.exit_code, p.planned_moves, p.planned_bytes,
 	p.plan_ms, p.degraded, COALESCE(m.attempted, p.attempted), COALESCE(m.succeeded, p.succeeded),
 	COALESCE(m.skipped_open, p.skipped_open), COALESCE(m.skipped_other, p.skipped_other), COALESCE(m.failed, p.failed),
-	COALESCE(m.bytes_moved, p.bytes_moved), p.peak_concurrency, p.duration_ms,
+	COALESCE(m.bytes_moved, p.bytes_moved), p.peak_concurrency, p.duration_ms, p.progress, p.scan, p.passes_ms,
 	COALESCE(u.service_result, ''), COALESCE(u.exit_code || '/' || u.exit_status, '')
 FROM p LEFT JOIN m ON m.run_id = p.run_id
 LEFT JOIN unit_results u ON u.rowid = (SELECT MAX(rowid) FROM unit_results WHERE invocation_id = p.invocation_id AND p.invocation_id <> '')

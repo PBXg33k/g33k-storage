@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/PBXg33k/g33k-storage/internal/config"
 )
@@ -38,7 +39,10 @@ type fileRec struct {
 type scanResult struct {
 	groups    []*InodeGroup
 	fileCount int
+	dirCount  int64
 	tempFiles []TempFile
+	walkTime  time.Duration // walking the tree
+	groupTime time.Duration // sorting and grouping afterwards
 }
 
 // scanTierRoot walks t's storage root. Once ctx is cancelled it stops walking and returns what it found so far;
@@ -53,13 +57,13 @@ func scanTierRoot(
 	skipExt map[string]bool,
 	nowUnix int64,
 ) ([]*InodeGroup, int) {
-	r := scanTier(ctx, cfg, t, fileHeat, dirHeat, clock, skipExt, nowUnix)
+	r := scanTier(ctx, cfg, t, fileHeat, dirHeat, clock, skipExt, nowUnix, nil, nil)
 	return r.groups, r.fileCount
 }
 
 // scanTier walks t's storage root with t.EffectiveWalkConcurrency() directories in flight and groups the files it
 // finds by inode. The result does not depend on the concurrency: files are grouped in the order a sequential
-// filepath.WalkDir visits them.
+// filepath.WalkDir visits them. p and tp, which may be nil, report its progress.
 func scanTier(
 	ctx context.Context,
 	cfg *config.Config,
@@ -69,26 +73,42 @@ func scanTier(
 	clock idleClock,
 	skipExt map[string]bool,
 	nowUnix int64,
+	p *Progress,
+	tp *tierProgress,
 ) scanResult {
+	start := time.Now()
+	tp.setPhase(tierScanning, p.nowNs())
 	if _, err := os.Stat(t.StorageRoot); err != nil {
+		tp.setPhase(tierDone, p.nowNs())
 		return scanResult{}
 	}
 	var recs []fileRec
 	var temps []TempFile
-	if n := t.EffectiveWalkConcurrency(); n > 1 {
-		recs, temps = walkParallel(ctx, t.StorageRoot, skipExt, n)
-		sort.Slice(recs, func(i, j int) bool { return walkOrderLess(recs[i].rel, recs[j].rel) })
-		sort.Slice(temps, func(i, j int) bool { return temps[i].Path < temps[j].Path })
+	var dirs int64
+	n := t.EffectiveWalkConcurrency()
+	if n > 1 {
+		recs, temps, dirs = walkParallel(ctx, t.StorageRoot, skipExt, n, p, tp)
 	} else {
-		recs, temps = walkSequential(ctx, t.StorageRoot, skipExt)
+		recs, temps, dirs = walkSequential(ctx, t.StorageRoot, skipExt, p, tp)
 	}
 	if ctx.Err() != nil {
 		return scanResult{}
 	}
+	walked := time.Now()
+	tp.setPhase(tierGrouping, p.nowNs())
+	if n > 1 {
+		sort.Slice(recs, func(i, j int) bool { return walkOrderLess(recs[i].rel, recs[j].rel) })
+		sort.Slice(temps, func(i, j int) bool { return temps[i].Path < temps[j].Path })
+	}
+	groups := groupByInode(cfg, t, recs, fileHeat, dirHeat, clock, nowUnix)
+	tp.setPhase(tierDone, p.nowNs())
 	return scanResult{
-		groups:    groupByInode(cfg, t, recs, fileHeat, dirHeat, clock, nowUnix),
+		groups:    groups,
 		fileCount: len(recs),
+		dirCount:  dirs,
 		tempFiles: temps,
+		walkTime:  walked.Sub(start),
+		groupTime: time.Since(walked),
 	}
 }
 
@@ -137,9 +157,12 @@ func addEntry(root, path string, d fs.DirEntry, kind int, recs *[]fileRec, temps
 	})
 }
 
-func walkSequential(ctx context.Context, root string, skipExt map[string]bool) ([]fileRec, []TempFile) {
+func walkSequential(ctx context.Context, root string, skipExt map[string]bool, p *Progress, tp *tierProgress) ([]fileRec, []TempFile, int64) {
 	var recs []fileRec
 	var temps []TempFile
+	var dirs int64
+	slot := tp.slot(0)
+	defer slot.leave()
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
@@ -151,23 +174,37 @@ func walkSequential(ctx context.Context, root string, skipExt map[string]bool) (
 			if skipWalkDir(d.Name()) {
 				return filepath.SkipDir
 			}
+			dirs++
+			if tp != nil {
+				tp.dirs.Add(1)
+				dp := path // a copy, so only directories escape to the heap
+				slot.enter(&dp, p.nowNs())
+			}
 			return nil
 		}
 		if k := entryKind(d.Name(), d.Type(), skipExt); k != 0 {
 			addEntry(root, path, d, k, &recs, &temps)
+			if tp != nil {
+				if k == 1 {
+					tp.files.Add(1)
+				} else {
+					tp.temps.Add(1)
+				}
+			}
 		}
 		return nil
 	})
-	return recs, temps
+	return recs, temps, dirs
 }
 
 // walkParallel reads up to workers directories at once. Entry order is unspecified; the caller sorts.
-func walkParallel(ctx context.Context, root string, skipExt map[string]bool, workers int) ([]fileRec, []TempFile) {
+func walkParallel(ctx context.Context, root string, skipExt map[string]bool, workers int, p *Progress, tp *tierProgress) ([]fileRec, []TempFile, int64) {
 	var (
 		mu      sync.Mutex
 		cond    = sync.NewCond(&mu)
 		queue   = []string{root}
 		pending = 1 // directories queued or being read
+		dirs    int64
 		recs    []fileRec
 		temps   []TempFile
 	)
@@ -179,16 +216,22 @@ func walkParallel(ctx context.Context, root string, skipExt map[string]bool, wor
 	})
 	defer stop()
 
-	readDir := func(dir string) (subdirs []string, r []fileRec, tf []TempFile) {
+	readDir := func(dir string, slot *workerSlot) (subdirs []string, r []fileRec, tf []TempFile) {
 		f, err := os.Open(dir)
 		if err != nil {
 			return nil, nil, nil
 		}
 		entries, _ := f.ReadDir(-1) // keep what was read even on error, like filepath.WalkDir
 		_ = f.Close()
-		for _, d := range entries {
+		if slot != nil {
+			slot.entries.Store(int64(len(entries)))
+		}
+		for i, d := range entries {
 			if ctx.Err() != nil {
 				return nil, nil, nil
+			}
+			if slot != nil && i&255 == 255 {
+				slot.entriesDone.Store(int64(i + 1))
 			}
 			path := filepath.Join(dir, d.Name())
 			if d.IsDir() {
@@ -205,10 +248,12 @@ func walkParallel(ctx context.Context, root string, skipExt map[string]bool, wor
 	}
 
 	var wg sync.WaitGroup
-	for range workers {
+	for w := range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			slot := tp.slot(w)
+			defer slot.leave()
 			for {
 				mu.Lock()
 				for len(queue) == 0 && pending > 0 && ctx.Err() == nil {
@@ -222,13 +267,22 @@ func walkParallel(ctx context.Context, root string, skipExt map[string]bool, wor
 				queue = queue[:len(queue)-1]
 				mu.Unlock()
 
-				subdirs, r, tf := readDir(dir)
+				slot.enter(&dir, p.nowNs())
+				subdirs, r, tf := readDir(dir, slot)
+				slot.leave()
 
 				mu.Lock()
 				queue = append(queue, subdirs...)
 				pending += len(subdirs) - 1
+				dirs++
 				recs = append(recs, r...)
 				temps = append(temps, tf...)
+				if tp != nil {
+					tp.dirs.Add(1)
+					tp.files.Add(int64(len(r)))
+					tp.temps.Add(int64(len(tf)))
+					tp.queue.Store(int64(len(queue)))
+				}
 				if len(subdirs) > 0 || pending == 0 {
 					cond.Broadcast()
 				}
@@ -237,7 +291,7 @@ func walkParallel(ctx context.Context, root string, skipExt map[string]bool, wor
 		}()
 	}
 	wg.Wait()
-	return recs, temps
+	return recs, temps, dirs
 }
 
 // walkOrderLess orders slash-separated relative paths the way filepath.WalkDir visits them: component by

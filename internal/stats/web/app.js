@@ -267,11 +267,74 @@ function activeItem(m) {
       m.path_count > 1 && el('span', {}, `${num(m.path_count)} names`),
       m.rescue && el('span', {}, 'rescue copy')));
 }
+// ---- planning
+const PLAN_PHASES = { starting: 'Loading heat data', scanning: 'Scanning tiers', planning: 'Planning moves', done: 'Plan done' };
+const SLOW_DIR_MS = 60000;
+const openBusy = new Set(); // tiers whose directory list is unfolded, kept across refreshes
+function busyItem(b) {
+  const path = b.dir ?? '', cut = path.lastIndexOf('/') + 1;
+  return el('li', {},
+    el('div', { class: 'row' },
+      el('div', { class: 'path' }, el('div', { class: 'file' }, path.slice(cut) || path), cut > 0 && el('div', { class: 'dir' }, path.slice(0, cut))),
+      b.for_ms >= SLOW_DIR_MS ? badge('warning', '!', `slow, ${dur(b.for_ms)}`) : el('span', { class: 'size' }, dur(b.for_ms))),
+    el('div', { class: 'meta' }, el('span', {}, !b.entries ? 'listing the directory' : b.done ? `${num(b.done)} of ${count(b.entries, 'entry', 'entries')} handled` : count(b.entries, 'entry', 'entries'))));
+}
+function planTier(t) {
+  const facts = [], out = [];
+  let state;
+  if (t.phase === 'done') state = `${count(t.files, 'file')}, ${count(t.dirs, 'dir')} in ${dur(t.elapsed_ms)}`;
+  else if (t.phase === 'missing') state = 'Unavailable, not scanned';
+  else if (t.phase === 'checking') state = 'Checking the mount';
+  else if (t.phase === 'grouping') state = `Grouping ${count(t.files, 'file')} (walk took ${dur(t.walk_ms)})`;
+  else state = `Scanning for ${dur(t.elapsed_ms)}`;
+  out.push(el('div', { class: 'row' }, el('span', { class: 'name' }, t.id), el('span', { class: 'sub' }, state)));
+  if (t.phase === 'scanning' || t.phase === 'grouping') {
+    if (t.prev_files) {
+      const pct = t.phase === 'grouping' ? 100 : Math.min(100, (t.files / t.prev_files) * 100);
+      out.push(meter(`${pct.toFixed(0)}% of the files of the previous scan`, pct));
+    }
+    if (t.phase === 'scanning') {
+      facts.push(t.prev_files ? `${num(t.files)} of ~${count(t.prev_files, 'file')}` : count(t.files, 'file'), count(t.dirs, 'dir'));
+      if (t.workers > 1) facts.push(`${num(t.queue)} dirs queued`, `${num((t.busy || []).length)} of ${num(t.workers)} readers busy`);
+      if (t.files_per_s) facts.push(`${num(Math.round(t.files_per_s))} files/s`);
+    }
+    if (t.eta_ms !== undefined) facts.push(`about ${dur(t.eta_ms)} left`);
+    else if (t.prev_files && t.files >= t.prev_files) facts.push(`past the previous count (+${num(t.files - t.prev_files)}), time left unknown`);
+    else if (!t.prev_files) facts.push('no previous scan, time left unknown');
+    out.push(el('div', { class: 'meta' }, facts.map((f) => el('span', {}, f))));
+  }
+  const busy = t.busy || [];
+  if (busy.length) {
+    const slow = busy.filter((b) => b.for_ms >= SLOW_DIR_MS).length;
+    const d = el('details', { ontoggle: (e) => (e.target.open ? openBusy.add(t.id) : openBusy.delete(t.id)), open: openBusy.has(t.id) },
+      el('summary', {}, `${count(busy.length, 'directory', 'directories')} being read`, slow > 0 && ` · ${num(slow)} slow`),
+      el('ul', { class: 'list busy' }, busy.map(busyItem)));
+    out.push(d);
+  }
+  return el('li', {}, out);
+}
+function planning(pl) {
+  if (!pl) return [el('p', { class: 'sub' }, 'Planning')];
+  const head = [PLAN_PHASES[pl.phase] || pl.phase, pl.phase === 'planning' && `for ${dur(pl.phase_ms)}`,
+    pl.eta_ms !== undefined ? `about ${dur(pl.eta_ms)} left` : 'time left unknown'].filter(Boolean).join(' · ');
+  return [el('p', { class: 'sub' }, head),
+    el('ul', { class: 'list', 'aria-label': 'Tier scans' }, pl.tiers.map(planTier)),
+    el('p', { class: 'note plan-note' }, `Updated ${dur(Math.max(0, Date.now() - new Date(pl.ts)))} ago. Times left are estimates from each tier's previous scan and the rate of the last few minutes.`)];
+}
+function scanTimes(r) {
+  if (!r.scan?.length) return null;
+  const rows = [...r.scan].sort((a, b) => b.scan_ms + b.group_ms - (a.scan_ms + a.group_ms));
+  return el('details', {}, el('summary', {}, `Plan ${dur(r.plan_ms)}, slowest scan ${rows[0].id} ${dur(rows[0].scan_ms + rows[0].group_ms)}`),
+    el('div', { class: 'scroll' }, el('table', {},
+      el('thead', {}, el('tr', {}, ['Tier', 'Files', 'Dirs', 'Walk', 'Grouping'].map((h) => el('th', {}, h)))),
+      el('tbody', {}, rows.map((s) => el('tr', {}, el('td', {}, s.id), el('td', {}, num(s.files)), el('td', {}, num(s.dirs)), el('td', {}, dur(s.scan_ms)), el('td', {}, dur(s.group_ms))))),
+      r.passes_ms !== undefined && el('tfoot', {}, el('tr', {}, el('td', {}, 'Planning passes'), el('td', {}), el('td', {}), el('td', {}, dur(r.passes_ms)), el('td', {}))))));
+}
 function progress(r) {
   const elapsed = Date.now() - new Date(r.started), active = r.active_moves || [];
   const head = [`since ${when(r.started)} (${dur(elapsed)})`, active.length > 1 && `${num(active.length)} parallel`].filter(Boolean).join(' · ');
   const out = [el('div', { class: 'row' }, stateBadge(RUN_STATES, 'running'), el('span', { class: 'sub' }, head))];
-  if (r.planned_moves === undefined) return [...out, el('p', { class: 'sub' }, 'Planning')];
+  if (r.planned_moves === undefined) return [...out, ...planning(r.planning)];
   const total = r.planned_bytes, pct = total ? (r.bytes_moved / total) * 100 : 0, moving = elapsed - r.plan_ms;
   out.push(meter(`${pct.toFixed(0)}% of planned bytes moved`, pct),
     el('div', { class: 'row sub' }, el('span', {}, `${bytes(r.bytes_moved)} of ${bytes(total)}`), el('span', {}, `${num(r.attempted)} of ${count(r.planned_moves, 'move')}`)));
@@ -304,7 +367,7 @@ function runItem(r) {
   return el('li', {}, el('div', { class: 'row' }, el('span', { class: 'name' }, when(r.started)), stateBadge(RUN_STATES, r.status)),
     el('div', { class: 'meta' }, facts.map((f) => el('span', {}, f))),
     r.degraded_tiers.length > 0 && el('p', { class: 'sub' }, `Degraded tiers: ${r.degraded_tiers.join(', ')}`),
-    r.error && el('p', { class: 'err' }, r.stage ? `${r.stage}: ${r.error}` : r.error), unit && el('p', { class: 'sub' }, unit));
+    r.error && el('p', { class: 'err' }, r.stage ? `${r.stage}: ${r.error}` : r.error), unit && el('p', { class: 'sub' }, unit), scanTimes(r));
 }
 function showRuns({ runs }) {
   const now = runs.find((r) => r.status === 'running');
