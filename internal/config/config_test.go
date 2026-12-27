@@ -359,11 +359,12 @@ func TestNetworkTierValidation(t *testing.T) {
 	}
 
 	for extra, want := range map[string]string{
-		", probe_timeout: 0s":          "invalid probe_timeout",
-		", probe_timeout: 10m":         "invalid probe_timeout",
-		", probe_timeout: soon":        "invalid probe_timeout",
-		", min_unallocated_pct: 5":     "cannot use min_unallocated_pct",
-		", bees_unit: beesd@x.service": "cannot use min_unallocated_pct or bees_unit",
+		", probe_timeout: 0s":           "invalid probe_timeout",
+		", probe_timeout: 10m":          "invalid probe_timeout",
+		", probe_timeout: soon":         "invalid probe_timeout",
+		", min_unallocated_pct: 5":      "cannot use min_unallocated_pct",
+		", bees_unit: beesd@x.service":  "cannot use min_unallocated_pct, min_unallocated_bytes or bees_unit",
+		", min_unallocated_bytes: 1GiB": "cannot use min_unallocated_pct",
 	} {
 		if _, err := parse(extra); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: got %v, want %q", extra, err, want)
@@ -622,5 +623,19 @@ func TestIOGroupFullDuplexNeedsEveryTier(t *testing.T) {
 	got := c.IOGroupFullDuplex()
 	if !got["juicefs"] || got["s3"] || got["nvme"] {
 		t.Fatalf("want juicefs duplex only (s3 has a tier without full_duplex), got %v", got)
+	}
+}
+
+func TestMinUnallocatedBytes(t *testing.T) {
+	cfg, err := config.Parse([]byte("tiers:\n  - {id: ssd, rank: 0, mount_point: /a, fs_type: btrfs, min_unallocated_bytes: 100GiB}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Tiers[0]; got.MinUnallocatedBytesParsed != 100<<30 || got.MinUnallocatedPct != 5 {
+		t.Fatalf("bytes %d pct %v", got.MinUnallocatedBytesParsed, got.MinUnallocatedPct)
+	}
+	if _, err := config.Parse([]byte("tiers:\n  - {id: ssd, rank: 0, mount_point: /a, fs_type: btrfs, min_unallocated_bytes: lots}\n")); err == nil ||
+		!strings.Contains(err.Error(), "invalid min_unallocated_bytes") {
+		t.Fatalf("bad value: %v", err)
 	}
 }

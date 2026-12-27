@@ -128,7 +128,7 @@ func build(t config.TierConfig, u btrfs.Usage, err error) Tier {
 		if u.SlackBytes > 0 && s.State == "OK" {
 			s.State = "RESIZE_SLACK_AVAILABLE"
 		}
-		if u.UnallocatedPct() < t.MinUnallocatedPct && s.State != "DEGRADED_RO" {
+		if u.UnallocatedShortfall(t.MinUnallocatedPct, t.MinUnallocatedBytesParsed) != "" && s.State != "DEGRADED_RO" {
 			s.State = "LOW_UNALLOCATED"
 		}
 	}

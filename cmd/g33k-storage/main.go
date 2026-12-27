@@ -105,7 +105,7 @@ Commands:
   db               State DB: 'restore', 'snapshot', 'check' or 'init' (tmpfs-backed DB)
   events           Record 'usage', a whole-backlog 'projection' or a service's 'unit-result' in the events directory
   hold             Stop moves into a tier for a while ('hold ssdpool --for 12h'); 'hold list', 'release'
-  bees-guard       Verify Btrfs unallocated space (> min_unallocated_pct) and gate beesd
+  bees-guard       Verify Btrfs unallocated space (min_unallocated_pct or _bytes) and gate beesd
 `)
 }
 
@@ -617,10 +617,9 @@ func runBeesGuard(args []string) {
 			}
 			continue
 		}
-		if u.HasBtrfsDetail && u.UnallocatedPct() < t.MinUnallocatedPct {
+		if why := u.UnallocatedShortfall(t.MinUnallocatedPct, t.MinUnallocatedBytesParsed); why != "" {
 			unsafeCount++
-			log.Printf("[bees-guard] UNSAFE %s: unallocated %.2f%% (%s) < min %.2f%%",
-				t.ID, u.UnallocatedPct(), humanize.IBytes(u.UnallocatedBytes), t.MinUnallocatedPct)
+			log.Printf("[bees-guard] UNSAFE %s: %s", t.ID, why)
 			if *enforce {
 				log.Printf("[bees-guard] stopping %s to prevent Btrfs metadata ENOSPC", t.BeesUnit)
 				_ = exec.Command("systemctl", "stop", t.BeesUnit).Run()

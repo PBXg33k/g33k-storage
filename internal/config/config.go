@@ -111,6 +111,12 @@ type TierConfig struct {
 	// picks DefaultWalkConcurrency for the tier's fs_type. A walk over NFS or JuiceFS waits on a round trip per
 	// directory, so reading several directories in parallel shortens it nearly in proportion.
 	WalkConcurrency int `yaml:"walk_concurrency,omitempty"`
+	// MinUnallocatedBytes, when set, replaces min_unallocated_pct with an absolute floor (e.g. "100GiB"). It also
+	// requires enough devices with room for a new metadata chunk (as many as the metadata profile has copies, e.g. 3
+	// for RAID1C3), which a total alone misses when all unallocated space sits on one or two devices.
+	MinUnallocatedBytes string `yaml:"min_unallocated_bytes,omitempty"`
+
+	MinUnallocatedBytesParsed uint64 `yaml:"-"`
 
 	MinFreeBytesParsed uint64        `yaml:"-"`
 	MinFileSizeParsed  int64         `yaml:"-"`
@@ -429,6 +435,13 @@ func (c *Config) NormalizeAndValidate() error {
 			}
 			t.MinFreeBytesParsed = v
 		}
+		if t.MinUnallocatedBytes != "" {
+			v, err := humanize.ParseBytes(t.MinUnallocatedBytes)
+			if err != nil {
+				return fmt.Errorf("tier %s invalid min_unallocated_bytes %q: %w", t.ID, t.MinUnallocatedBytes, err)
+			}
+			t.MinUnallocatedBytesParsed = v
+		}
 		if t.MinFileSize != "" {
 			v, err := humanize.ParseBytes(t.MinFileSize)
 			if err != nil {
@@ -468,8 +481,8 @@ func (c *Config) NormalizeAndValidate() error {
 			return fmt.Errorf("tier %s invalid walk_concurrency %d (must be 0..%d)", t.ID, t.WalkConcurrency, MaxWalkConcurrency)
 		}
 		if t.IsNetwork() {
-			if t.MinUnallocatedPct > 0 || t.BeesUnit != "" {
-				return fmt.Errorf("tier %s (fs_type=%s) cannot use min_unallocated_pct or bees_unit: Btrfs space and bees are managed on the server", t.ID, t.FSType)
+			if t.MinUnallocatedPct > 0 || t.MinUnallocatedBytes != "" || t.BeesUnit != "" {
+				return fmt.Errorf("tier %s (fs_type=%s) cannot use min_unallocated_pct, min_unallocated_bytes or bees_unit: Btrfs space and bees are managed on the server", t.ID, t.FSType)
 			}
 		}
 		if t.FSType == "btrfs" && t.MinUnallocatedPct <= 0 {

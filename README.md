@@ -137,7 +137,7 @@ So that one unreachable server cannot freeze the whole pool:
   optional tier from MergerFS at once, and re-attaches it after `--recover-after` (3) good checks in a row. It also
   re-attaches an optional tier that is mounted later, like `mergerfs sync`.
 - Network tiers are optional by default, never receive `critical_sync` replicas, and reject `bees_unit` and
-  `min_unallocated_pct`: the server manages its own file system.
+  `min_unallocated_pct`/`min_unallocated_bytes`: the server manages its own file system.
 - **Limits.** Detection takes up to `interval + probe_timeout`. Calls already waiting on the server keep waiting until
   it is back. MergerFS serves its control file with the same threads as file access, so if every MergerFS thread is
   already waiting on the server, the branch cannot be dropped until one returns. A mover copy in progress waits too.
