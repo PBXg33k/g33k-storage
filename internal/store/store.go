@@ -298,6 +298,20 @@ func (s *Store) LoadHeatSnapshot(nowUnix int64, halfLifeHours float64) (*HeatSna
 	}, nil
 }
 
+// FileHeat returns one file's decayed heat score and its last recorded read (both 0 when the file was never
+// read), as LoadHeatSnapshot would give them, without loading the whole table.
+func (s *Store) FileHeat(relPath string, nowUnix int64, halfLifeHours float64) (score float64, lastRead int64, err error) {
+	var raw float64
+	err = s.db.QueryRow(`SELECT score, updated_unix FROM file_heat WHERE rel_path = ?`, relPath).Scan(&raw, &lastRead)
+	if err == sql.ErrNoRows {
+		return 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	return DecayedScore(raw, lastRead, nowUnix, halfLifeHours), lastRead, nil
+}
+
 func (s *Store) UpsertHash(rec HashRecord) error {
 	_, err := s.db.Exec(`
 		INSERT INTO file_hashes (tier_id, rel_path, size, mtime_ns, blake3, updated_unix)

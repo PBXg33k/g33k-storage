@@ -34,10 +34,13 @@ type devIno struct {
 }
 
 type Summary struct {
-	Attempted       int
-	Succeeded       int
-	SkippedOpen     int
-	SkippedOther    int
+	Attempted    int
+	Succeeded    int
+	SkippedOpen  int
+	SkippedOther int
+	// SkippedStale (included in SkippedOther) counts moves skipped because the source no longer matched the
+	// plan (see StaleSourceError).
+	SkippedStale    int
 	Failed          int
 	BytesMoved      uint64
 	PeakConcurrency int
@@ -637,6 +640,21 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 			canceledRun = true
 			return
 		}
+		if res.err != nil && isStale(res.err) {
+			log.Printf("[mover] SKIP %v (%s -> %s)", res.err, op.SrcTierID, op.DstTierID)
+			sum.SkippedOther++
+			sum.SkippedStale++
+			recordUnfreedDrain(op)
+			ev.Emit(&events.MoveSkipped{MoveInfo: info, Skip: events.SkipStale})
+			// The tier checks passed before the recheck, so the tiers answer.
+			for _, id := range []string{op.SrcTierID, op.DstTierID} {
+				if _, down := tierDownUntil[id]; down {
+					delete(tierDownUntil, id)
+					log.Printf("[mover] tier %s answers again: resuming moves to and from it", id)
+				}
+			}
+			return
+		}
 		if res.err != nil {
 			log.Printf("[mover] ERROR moving %s (%s -> %s): %v", op.Group.RelPaths[0], op.SrcTierID, op.DstTierID, res.err)
 			sum.Failed++
@@ -928,7 +946,7 @@ func ExecuteWithOptions(ctx context.Context, cfg *config.Config, st *store.Store
 					if ctx.Err() != nil {
 						err = ctx.Err()
 					} else {
-						digestHex, err = moveInodeGroup(ctx, cfg, srcTier, dstTier, op, buf, verifyTier, progress)
+						digestHex, err = moveInodeGroup(ctx, cfg, st, srcTier, dstTier, op, buf, verifyTier, progress)
 					}
 					doneCh <- moveResult{
 						idx:        idx,
@@ -1003,6 +1021,7 @@ func moveInfo(idx int, op planner.MoveOp, tiers map[string]config.TierConfig) ev
 func moveInodeGroup(
 	ctx context.Context,
 	cfg *config.Config,
+	st *store.Store,
 	srcTier, dstTier config.TierConfig,
 	op planner.MoveOp,
 	buf []byte,
@@ -1021,6 +1040,10 @@ func moveInodeGroup(
 	}
 	srcPrimary := filepath.Join(srcTier.StorageRoot, primaryRel)
 	dstPrimary := filepath.Join(dstTier.StorageRoot, primaryRel)
+
+	if err := recheckSource(cfg, st, srcTier, dstTier, op, time.Now().Unix()); err != nil {
+		return "", err
+	}
 
 	// Guard: never overwrite an unexpected existing file on destination
 	if _, err := os.Lstat(dstPrimary); err == nil {

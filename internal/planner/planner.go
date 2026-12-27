@@ -56,7 +56,9 @@ type MoveOp struct {
 	SrcTierID      string     `json:"src_tier"`
 	DstTierID      string     `json:"dst_tier"`
 	RescueReadOnly bool       `json:"rescue_read_only,omitempty"`
-	Group          InodeGroup `json:"group"`
+	// Emergency marks a demotion that skipped min_demote_idle_days to restore the source's min_free_bytes.
+	Emergency bool       `json:"emergency,omitempty"`
+	Group     InodeGroup `json:"group"`
 }
 
 type ShadowDuplicate struct {
@@ -783,9 +785,11 @@ func BuildPlanWithOptions(ctx context.Context, cfg *config.Config, st *store.Sto
 				if !belowMinFree(snap) {
 					break
 				}
-				placeInRanks(ActionDemote, srcIdx, g, snap.Tier.Rank+1, g.MaxRank, 1, func() string {
+				if placeInRanks(ActionDemote, srcIdx, g, snap.Tier.Rank+1, g.MaxRank, 1, func() string {
 					return fmt.Sprintf("tier %s below min_free_bytes (age bypass); idle %.1fd, heat %.2f", snap.Tier.ID, g.IdleDays, g.HeatScore)
-				})
+				}) {
+					moves[len(moves)-1].Emergency = true
+				}
 			}
 		}
 	}

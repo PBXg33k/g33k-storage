@@ -238,6 +238,9 @@ func TestEmergencyMinFreeBytesAgeBypass(t *testing.T) {
 	if !strings.Contains(plan.Moves[0].Reason, "age bypass") {
 		t.Fatalf("expected age bypass reason, got %q", plan.Moves[0].Reason)
 	}
+	if !plan.Moves[0].Emergency {
+		t.Fatal("an age-bypass demotion must be marked Emergency, so the mover's recheck keeps it")
+	}
 }
 
 func TestDegradedReadOnlyBypassAndHotRescue(t *testing.T) {
