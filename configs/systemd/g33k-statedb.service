@@ -9,7 +9,8 @@ Environment=SQLITE_TMPDIR=/run/g33k-storage/db
 ExecStart=/usr/local/bin/g33k-storage db restore --config /etc/g33k-storage/config.yaml
 # heatd and the mover are ordered After= this unit, so at shutdown this runs once both have stopped.
 ExecStop=/usr/local/bin/g33k-storage db snapshot --config /etc/g33k-storage/config.yaml
-TimeoutStopSec=180
+# A multi-GiB DB takes minutes to snapshot, longer if it waits for a running snapshot's lock first.
+TimeoutStopSec=10min
 
 [Install]
 WantedBy=multi-user.target

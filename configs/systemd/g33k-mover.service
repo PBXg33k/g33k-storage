@@ -15,7 +15,11 @@ ExecStartPre=/usr/local/bin/g33k-storage bees-guard --config /etc/g33k-storage/c
 ExecStart=/usr/local/bin/g33k-storage run --config /etc/g33k-storage/config.yaml --drain-marker /run/g33k-storage/mover.drained
 ExecStartPost=-/bin/sh -c 'test -e /run/g33k-storage/mover.drained || exec /usr/local/bin/g33k-storage sync-critical --config /etc/g33k-storage/config.yaml'
 # With events enabled, also: ExecStopPost=-/usr/local/bin/g33k-storage events unit-result --dir /mnt/nvme-hot/.g33k-storage/events
-ExecStopPost=-/usr/local/bin/g33k-storage db snapshot --config /etc/g33k-storage/config.yaml
+# The snapshot runs in its own unit: it takes minutes for a multi-GiB DB, and this unit's stop timeout
+# (TimeoutStopSec, 90 s) covers every ExecStopPost together. Killed here, it left its DB-sized staging
+# copy on the state DB tmpfs, filling it (sm1, 2026-12-23/24), and the steps after it never ran.
+# It runs after a drained run as well, so the moves made before the drain are kept.
+ExecStopPost=-/usr/bin/systemctl start --no-block g33k-statedb-snapshot.service
 ExecStopPost=-/bin/sh -c 'test -e /run/g33k-storage/mover.drained || exec /usr/bin/systemctl start --no-block g33k-fstrim.service'
 Nice=15
 IOSchedulingClass=idle

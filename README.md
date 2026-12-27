@@ -59,6 +59,7 @@ CGO_ENABLED=0 go test -v ./...
    sudo g33k-storage db check --path /path/to/old/state.db
    sudo g33k-storage db snapshot --from /path/to/old/state.db
    ```
+   Size the tmpfs for at least twice the DB: a snapshot stages a full copy next to it (`.snap-*`) before publishing it compressed. `db snapshot` refuses to start when that copy would leave less than 5% of the tmpfs free, removes copies left by killed snapshots, and removes its own on SIGTERM. `events usage` reports how full the tmpfs is; the statistics page warns from 80%.
 5. Enable the state DB, its hourly snapshots, the read-heat collector and the nightly mover timer:
    ```bash
    sudo systemctl enable --now g33k-statedb.service g33k-statedb-snapshot.timer

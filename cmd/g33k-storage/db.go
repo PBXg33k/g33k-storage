@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -71,6 +74,11 @@ func runDB(args []string) {
 
 	switch sub {
 	case "restore":
+		unlock, err := lockSnapshots(cfg)
+		if err != nil {
+			log.Fatalf("snapshot lock: %v", err)
+		}
+		defer unlock()
 		src, err := store.Restore(cfg.DatabasePath, cfg.DatabaseSnapshot.Dir)
 		if err != nil {
 			log.Fatalf("restore: %v (start empty only on purpose: 'g33k-storage db init')", err)
@@ -90,14 +98,22 @@ func runDB(args []string) {
 			log.Fatalf("snapshot lock: %v", err)
 		}
 		defer unlock()
+		// A stop timeout sends SIGTERM: end early and remove the staging copy instead of leaving a DB-sized
+		// file on the tmpfs. SIGKILL cannot be caught; the next snapshot removes what that leaves.
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
 		path, published, err := store.Snapshot(src, store.SnapshotOptions{
 			Dir:        cfg.DatabaseSnapshot.Dir,
 			KeepHourly: cfg.DatabaseSnapshot.KeepHourly,
 			KeepDaily:  cfg.DatabaseSnapshot.KeepDaily,
 			Force:      *force,
+			Ctx:        ctx,
 		})
 		if err != nil {
 			unlock()
+			if ctx.Err() != nil {
+				log.Fatalf("snapshot interrupted by a signal; staging copy removed, nothing published")
+			}
 			log.Fatalf("snapshot: %v", err)
 		}
 		if !published {

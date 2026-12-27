@@ -487,10 +487,17 @@ async function loadScoped(feed = true) {
     showTotals(summary); showDaily(daily); showMatrix(matrix);
   } finally { if (gen === generation) $('#scoped').classList.remove('loading'); }
 }
+// A full state DB file system fails heatd's and the mover's writes, so it is shown once it passes warn_pct.
+function stateDBBadge(db) {
+  if (!db || db.level === 'ok') return null;
+  const left = db.stages ? `, ${count(db.stages, 'snapshot copy', 'snapshot copies')} of ${bytes(db.stage_bytes)} in it` : '';
+  return [' ', badge(db.level, db.level === 'critical' ? '×' : '!', `State DB space ${Math.round(db.used_pct)}% full (${bytes(db.used_bytes)} of ${bytes(db.total_bytes)}${left})`)];
+}
 async function loadNow() {
   const [status, usage, runs] = await Promise.all([api('status'), api('usage'), api('runs', { limit: 15 })]);
   zone = status.timezone; since = status.recorded_since; groups = status.groups || [];
-  replace($('#health'), status.ok ? badge('good', '✓', `Up to date, ${when(status.last_scan)}`) : badge('critical', '×', `Not reading events: ${status.ingest_error || 'starting'}`));
+  replace($('#health'), status.ok ? badge('good', '✓', `Up to date, ${when(status.last_scan)}`) : badge('critical', '×', `Not reading events: ${status.ingest_error || 'starting'}`),
+    stateDBBadge(usage.state_db));
   $('#foot').textContent = [`Days and times: ${zone}`, since && `recorded since ${when(since)}`, status.bad_lines && `${count(status.bad_lines, 'unreadable line')} skipped`, status.prune_error && `clean-up failed: ${status.prune_error}`].filter(Boolean).join(' · ');
   showTiers(usage); showRuns(runs);
   flows(runs.runs.find((r) => r.status === 'running')?.active_moves || []);

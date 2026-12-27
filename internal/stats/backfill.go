@@ -188,8 +188,9 @@ func (d *DB) currentRanks() (map[string]int, error) {
 }
 
 type usageEvent struct {
-	TS    time.Time       `json:"ts"`
-	Tiers []tierstat.Tier `json:"tiers"`
+	TS      time.Time            `json:"ts"`
+	Tiers   []tierstat.Tier      `json:"tiers"`
+	StateDB *events.StateDBUsage `json:"state_db"`
 }
 
 // lastUsage returns nil if no usage was recorded.

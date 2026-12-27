@@ -177,7 +177,19 @@ type UnitResult struct {
 
 type TierUsage struct {
 	Header
-	Tiers any `json:"tiers"`
+	Tiers   any           `json:"tiers"`
+	StateDB *StateDBUsage `json:"state_db,omitempty"`
+}
+
+// StateDBUsage is the file system holding the live state DB (a tmpfs on sm1). Snapshots stage a copy of
+// the DB there, so a copy left behind by a killed snapshot can fill it and fail every DB writer.
+type StateDBUsage struct {
+	Path       string `json:"path"`
+	TotalBytes uint64 `json:"total_bytes"`
+	UsedBytes  uint64 `json:"used_bytes"`
+	DBBytes    uint64 `json:"db_bytes"`    // state.db with its -wal and -shm
+	Stages     int    `json:"stages"`      // snapshot/restore staging copies, in progress or left over
+	StageBytes uint64 `json:"stage_bytes"` // their size
 }
 
 // TierProjection is where each tier ends up once every pending move is done: a plan of the whole backlog,

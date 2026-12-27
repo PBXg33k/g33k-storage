@@ -560,7 +560,7 @@ func TestRealEmitter(t *testing.T) {
 	m := move(0, 1, 4, "ok", "bad\xff")
 	e.Emit(&m)
 	e.Emit(&events.RunEnd{Status: events.StatusOK, Attempted: 1, Succeeded: 1, BytesMoved: 4})
-	e.Emit(&events.TierUsage{Tiers: []tierstat.Tier{{ID: "t0", UsedBytes: 3}}})
+	e.Emit(&events.TierUsage{Tiers: []tierstat.Tier{{ID: "t0", UsedBytes: 3}}, StateDB: &events.StateDBUsage{Path: "/db", TotalBytes: 100, UsedBytes: 26}})
 	e.Emit(&events.TierProjection{Tiers: []events.ProjectedTier{{ID: "t0", ProjectedBytes: 2}}})
 	if err := d.Scan(dir); err != nil {
 		t.Fatal(err)
@@ -573,8 +573,35 @@ func TestRealEmitter(t *testing.T) {
 	if len(rs) != 1 || rs[0].Status != "ok" || len(ms) != 1 || ms[0].Paths[1] != "bad�" {
 		t.Fatalf("%+v %+v", rs, ms)
 	}
-	if u, _ := d.Usage(time.Now()); u.Projection == nil || u.Projection.Tiers[0].ProjectedBytes != 2 {
+	if u, _ := d.Usage(time.Now()); u.Projection == nil || u.Projection.Tiers[0].ProjectedBytes != 2 || u.StateDB == nil || u.StateDB.Level != "ok" {
 		t.Fatalf("%+v", u)
+	}
+}
+
+// Three copies left by killed snapshots filled the state DB tmpfs on sm1 before anyone noticed.
+func TestStateDBLevel(t *testing.T) {
+	d, f := newDB(t), newFeed(t)
+	if u, _ := d.Usage(base); u.StateDB != nil {
+		t.Fatalf("%+v", u.StateDB)
+	}
+	for i, c := range []struct {
+		used  uint64
+		level string
+	}{{26, "ok"}, {80, "warning"}, {95, "critical"}} {
+		f.add(fmt.Sprintf("U%d", i), "tier_usage", i, events.TierUsage{Tiers: []tierstat.Tier{{ID: "t0"}},
+			StateDB: &events.StateDBUsage{Path: "/run/db", TotalBytes: 100, UsedBytes: c.used, DBBytes: 26, Stages: 2, StageBytes: 50}})
+		scan(t, d, f)
+		u, err := d.Usage(base.Add(time.Duration(i) * time.Minute))
+		if err != nil || u.StateDB == nil || u.StateDB.Level != c.level || u.StateDB.UsedPct != float64(c.used) || u.StateDB.Stages != 2 {
+			t.Fatalf("used %d: %+v %v", c.used, u.StateDB, err)
+		}
+	}
+	// An older event without the field (an older binary) shows nothing rather than failing.
+	d2, f2 := newDB(t), newFeed(t)
+	f2.add("U", "tier_usage", 0, events.TierUsage{Tiers: []tierstat.Tier{{ID: "t0"}}})
+	scan(t, d2, f2)
+	if u, err := d2.Usage(base); err != nil || u.StateDB != nil {
+		t.Fatalf("%+v %v", u, err)
 	}
 }
 

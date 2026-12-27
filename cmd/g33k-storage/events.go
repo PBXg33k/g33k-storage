@@ -15,6 +15,7 @@ import (
 	"github.com/PBXg33k/g33k-storage/internal/config"
 	"github.com/PBXg33k/g33k-storage/internal/events"
 	"github.com/PBXg33k/g33k-storage/internal/planner"
+	"github.com/PBXg33k/g33k-storage/internal/store"
 	"github.com/PBXg33k/g33k-storage/internal/tierstat"
 )
 
@@ -34,7 +35,8 @@ func runEvents(args []string) {
 		if cfg.Events.Dir == "" {
 			log.Fatalf("events.dir is not configured")
 		}
-		events.New(cfg.Events.Dir).Emit(&events.TierUsage{Tiers: tierstat.Collect(cfg, tierstat.Inspect, tierstat.DefaultTimeout)})
+		events.New(cfg.Events.Dir).Emit(&events.TierUsage{Tiers: tierstat.Collect(cfg, tierstat.Inspect, tierstat.DefaultTimeout),
+			StateDB: stateDBUsage(cfg.DatabasePath)})
 		if err := events.Prune(cfg.Events.Dir, cfg.Events.RetentionDays, time.Now()); err != nil {
 			log.Fatalf("prune events: %v", err)
 		}
@@ -122,4 +124,26 @@ func projectionEvent(plan *planner.Plan, took time.Duration) *events.TierProject
 		}
 	}
 	return ev
+}
+
+// stateDBUsage measures the file system of the state DB, or returns nil if it cannot.
+func stateDBUsage(dbPath string) *events.StateDBUsage {
+	if dbPath == "" {
+		return nil
+	}
+	dir := filepath.Dir(dbPath)
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		log.Printf("state DB usage: %v", err)
+		return nil
+	}
+	bs := uint64(st.Bsize)
+	u := &events.StateDBUsage{Path: dir, TotalBytes: st.Blocks * bs, UsedBytes: (st.Blocks - st.Bfree) * bs}
+	for _, sfx := range []string{"", "-wal", "-shm"} {
+		if fi, err := os.Stat(dbPath + sfx); err == nil {
+			u.DBBytes += uint64(fi.Size())
+		}
+	}
+	u.Stages, u.StageBytes = store.StageSizes(dir)
+	return u
 }

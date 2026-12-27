@@ -320,6 +320,35 @@ type UsageNow struct {
 	Stale      bool            `json:"stale"`
 	Tiers      []tierstat.Tier `json:"tiers"`
 	Projection *Projection     `json:"projection"`
+	StateDB    *StateDB        `json:"state_db"`
+}
+
+// StateDB is how full the file system of the live state DB is. Level is "ok", "warning" from
+// stateDBWarnPct and "critical" from stateDBCriticalPct: a full one fails heatd's and the mover's writes.
+type StateDB struct {
+	events.StateDBUsage
+	UsedPct float64 `json:"used_pct"`
+	Level   string  `json:"level"`
+	WarnPct float64 `json:"warn_pct"`
+}
+
+const (
+	stateDBWarnPct     = 80
+	stateDBCriticalPct = 95
+)
+
+func newStateDB(u *events.StateDBUsage) *StateDB {
+	if u == nil || u.TotalBytes == 0 {
+		return nil
+	}
+	s := &StateDB{StateDBUsage: *u, UsedPct: float64(u.UsedBytes) / float64(u.TotalBytes) * 100, Level: "ok", WarnPct: stateDBWarnPct}
+	switch {
+	case s.UsedPct >= stateDBCriticalPct:
+		s.Level = "critical"
+	case s.UsedPct >= stateDBWarnPct:
+		s.Level = "warning"
+	}
+	return s
 }
 
 // Projection is where each tier ends up once every pending move is done.
@@ -346,6 +375,7 @@ func (d *DB) Usage(now time.Time) (*UsageNow, error) {
 		if u.Tiers != nil {
 			out.Tiers = u.Tiers
 		}
+		out.StateDB = newStateDB(u.StateDB)
 	}
 	var s string
 	switch err := d.r.QueryRow("SELECT value FROM meta WHERE key = 'projection'").Scan(&s); err {

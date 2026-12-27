@@ -7,5 +7,8 @@ After=g33k-statedb.service
 Type=oneshot
 Environment=SQLITE_TMPDIR=/run/g33k-storage/db
 ExecStart=/usr/local/bin/g33k-storage db snapshot --config /etc/g33k-storage/config.yaml
+# Started by the hourly timer and after every mover run. It may wait for another snapshot's lock first.
+# On stop it removes its staging copy; one left by SIGKILL is removed by the next snapshot.
+TimeoutStartSec=30min
 Nice=10
 IOSchedulingClass=idle
